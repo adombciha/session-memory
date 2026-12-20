@@ -61,6 +61,18 @@ pub struct WorkspaceInfo {
     pub recent_subjects: Vec<String>,
 }
 
+impl WorkspaceInfo {
+    /// Target branch for a handoff card: an explicit non-blank branch wins; otherwise the
+    /// current branch, or `None` on detached HEAD (never an implicit `detached@<sha>` card).
+    pub fn handoff_branch(&self, explicit: Option<&str>) -> Option<String> {
+        match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => Some(b.to_string()),
+            None if self.is_detached => None,
+            None => Some(self.branch.clone()),
+        }
+    }
+}
+
 /// Compute the 16-lowercase-hex workspace identifier (first 8 bytes of SHA-256).
 pub fn workspace_id_for_path(path: &Path) -> String {
     let mut hasher = Sha256::new();

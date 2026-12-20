@@ -348,3 +348,119 @@ fn mcp_and_cli_handoff_merge_end_to_end() {
     assert_eq!(card.next_steps, vec!["task-b", "task-c", "task-d"]);
     assert_eq!(active.referenced_files, vec!["lib.rs"]);
 }
+
+fn dummy_ws(is_detached: bool) -> git::WorkspaceInfo {
+    git::WorkspaceInfo {
+        canon_cwd: "/tmp/x".into(),
+        main_root: "/tmp/x".into(),
+        workspace_id: "0123456789abcdef".to_string(),
+        branch: "main".to_string(),
+        head_sha: Some("abc1234".to_string()),
+        is_git: true,
+        is_detached,
+        dirty_count: 0,
+        dirty_paths: vec![],
+        recent_subjects: vec![],
+    }
+}
+
+#[test]
+fn workspace_handoff_branch_rule() {
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(dummy_ws(false).handoff_branch(None), s("main"));
+    assert_eq!(dummy_ws(false).handoff_branch(Some(" feat ")), s("feat"));
+    assert_eq!(dummy_ws(true).handoff_branch(None), None);
+    assert_eq!(dummy_ws(true).handoff_branch(Some("  ")), None);
+    assert_eq!(dummy_ws(true).handoff_branch(Some("feat")), s("feat"));
+}
+
+#[test]
+fn detached_head_handoff_rule_is_shared_by_cli_and_mcp() {
+    let data = TempDir::new().expect("data");
+    let run_dir = TempDir::new().expect("run");
+    let home = TempDir::new().expect("home");
+    let repo = TempDir::new().expect("repo");
+    init_repo(repo.path());
+    git_ok(repo.path(), &["checkout", "--detach", "HEAD"]);
+
+    let cli = |args: &[&str]| {
+        cargo_bin_cmd!("session-memory")
+            .current_dir(repo.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_RUNTIME_DIR", run_dir.path())
+            .env("HOME", home.path())
+            .env_remove("SESSION_MEMORY_DISABLED")
+            .env_remove("SESSION_MEMORY_INJECT")
+            .arg("handoff")
+            .args(args)
+            .output()
+            .expect("cli handoff")
+    };
+    assert!(!cli(&["--goal", "cli no branch"]).status.success());
+    assert!(!cli(&["--branch", "   ", "--goal", "x"]).status.success());
+    assert!(cli(&["--branch", "feat-cli", "--goal", "cli explicit"])
+        .status
+        .success());
+
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("session-memory"))
+        .arg("mcp")
+        .current_dir(repo.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_RUNTIME_DIR", run_dir.path())
+        .env("HOME", home.path())
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut send_recv = |val: Value| -> Value {
+        writeln!(stdin, "{val}").expect("write");
+        stdin.flush().expect("flush");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read");
+        serde_json::from_str(&line).expect("json")
+    };
+    let _ = send_recv(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+    );
+    let mut call = |id: u64, args: Value| {
+        send_recv(json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"memory_handoff","arguments":args}
+        }))
+    };
+    assert_eq!(
+        call(2, json!({"goal":"mcp no branch"}))["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(3, json!({"goal":"x","branch":"  "}))["result"]["isError"],
+        true
+    );
+    let ok = call(4, json!({"goal":"mcp explicit","branch":"feat-mcp"}));
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+    drop(stdin);
+    let _ = child.wait();
+
+    let ws = git::resolve_workspace(repo.path(), true);
+    let (st, _) = MemoryStore::open(
+        &data.path().join("session-memory"),
+        &ws.workspace_id,
+        OpenMode::Read,
+    )
+    .expect("read");
+    let goal = |br: &str| {
+        st.get_active_handoff(br).expect("get").map(|r| {
+            serde_json::from_str::<HandoffCard>(&r.content)
+                .expect("card")
+                .goal
+        })
+    };
+    assert_eq!(goal("feat-cli").as_deref(), Some("cli explicit"));
+    assert_eq!(goal("feat-mcp").as_deref(), Some("mcp explicit"));
+    assert_eq!(goal(&ws.branch), None);
+    assert_eq!(goal("main"), None);
+}
