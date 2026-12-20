@@ -333,16 +333,12 @@ fn open_write_ws(
     data_dir: &Path,
     snapshot: bool,
     home_guard: Option<Option<&Path>>,
-    forbid_detached: bool,
 ) -> Result<(WorkspaceInfo, MemoryStore, i64), Value> {
     let ws = git::resolve_workspace(cwd, snapshot);
     if let Some(home) = home_guard {
         if is_forbidden_write_root(&ws, home) {
             return Err(tool_error("refusing to write memory at $HOME or /"));
         }
-    }
-    if forbid_detached && ws.is_detached {
-        return Err(tool_error("refusing memory_handoff on detached HEAD"));
     }
     let (store, _) =
         MemoryStore::open(data_dir, &ws.workspace_id, OpenMode::Write).map_err(map_store_error)?;
@@ -368,7 +364,7 @@ fn validate_files(files: &[String]) -> Result<Vec<String>, Value> {
 
 fn run_memory_bootstrap(cwd: &Path, data_dir: &Path) -> Result<Value, Value> {
     let started = Instant::now();
-    let (ws, mut store, now) = open_write_ws(cwd, data_dir, true, None, false)?;
+    let (ws, mut store, now) = open_write_ws(cwd, data_dir, true, None)?;
     let boot = retrieve::render_bootstrap(&store, &ws, now).map_err(map_store_error)?;
     let ms = started.elapsed().as_millis() as u64;
     store
@@ -416,7 +412,7 @@ fn run_memory_search(cwd: &Path, data_dir: &Path, args: &Value) -> Result<Value,
         limit: p.limit.unwrap_or(5).clamp(1, 5),
     };
     let started = Instant::now();
-    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, None, false)?;
+    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, None)?;
     let res = retrieve::search_memories(&store, &ws, &sp, now).map_err(map_store_error)?;
     let ms = started.elapsed().as_millis() as u64;
     let br = sp.branch.as_deref().unwrap_or(&ws.branch);
@@ -477,14 +473,10 @@ fn run_memory_handoff(
             "handoff > {MAX_HANDOFF_CHARS} chars ({total_chars})"
         )));
     }
-    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, Some(home), true)?;
-    let branch = p
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ws.branch)
-        .to_string();
+    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, Some(home))?;
+    let branch = ws.handoff_branch(p.branch.as_deref()).ok_or_else(|| {
+        tool_error("refusing memory_handoff on detached HEAD without an explicit branch")
+    })?;
     let card = HandoffCard {
         goal: goal.to_string(),
         completed: p.completed,
@@ -551,7 +543,7 @@ fn run_memory_pin(
         )));
     }
     let clean_files = validate_files(&p.referenced_files)?;
-    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, Some(home), false)?;
+    let (ws, mut store, now) = open_write_ws(cwd, data_dir, false, Some(home))?;
     let branch = if scope == MemoryScope::RepoDurable {
         String::new()
     } else {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **MCP `memory_handoff` on detached HEAD (`git`, `cli_ops`, `mcp`):** 現在可帶明確的 `branch` 寫入，規則與 CLI `--branch` 相同。空白的 `branch` 視為未指定，沒有 `branch` 時仍拒絕且不寫入任何資料。這條規則集中在 `WorkspaceInfo::handoff_branch`，CLI 與 MCP 共用。
+
 ### Tests
 
 - **Hermetic spawned binaries (`tests/handoff_merge.rs`, `tests/adversarial_regression.rs`):**

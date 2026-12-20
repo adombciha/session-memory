@@ -264,11 +264,9 @@ pub(crate) fn cmd_handoff(
     if mr == root || cwd == root || home.is_some_and(|h| mr == h || cwd == h) {
         return Err("拒絕在 $HOME 或 / 目錄寫入交接卡".into());
     }
-    let explicit_branch = branch_arg.map(str::trim).filter(|s| !s.is_empty());
-    if ws.is_detached && explicit_branch.is_none() {
-        return Err("detached HEAD 狀態下請使用 --branch 指定目標分支".into());
-    }
-    let branch = explicit_branch.unwrap_or(&ws.branch).to_string();
+    let branch = ws
+        .handoff_branch(branch_arg)
+        .ok_or("detached HEAD 狀態下請使用 --branch 指定目標分支")?;
     let mode = if merge {
         HandoffMode::Merge
     } else {
