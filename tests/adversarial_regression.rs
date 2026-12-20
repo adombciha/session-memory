@@ -54,6 +54,8 @@ fn spawn_hook(bin: &Path, args: &[&str], env: (&Path, &Path, &Path, &Path), stdi
         .env("XDG_DATA_HOME", env.0)
         .env("XDG_RUNTIME_DIR", env.1)
         .env("HOME", env.2)
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
         .current_dir(env.3)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -160,6 +162,8 @@ fn concurrent_cold_start_processes_race_on_fresh_db_and_registry() {
                             .env("XDG_DATA_HOME", &xd)
                             .env("XDG_RUNTIME_DIR", &xr)
                             .env("HOME", &hm)
+                            .env_remove("SESSION_MEMORY_DISABLED")
+                            .env_remove("SESSION_MEMORY_INJECT")
                             .current_dir(&rp)
                             .output()
                             .expect("cli note");
@@ -738,6 +742,8 @@ fn mcp_exact_limits_malformed_jsonrpc_home_symlink_and_agy_traversal() {
             .env("XDG_DATA_HOME", &xdg_data)
             .env("XDG_RUNTIME_DIR", &xdg_runtime)
             .env("HOME", &real_home)
+            .env_remove("SESSION_MEMORY_DISABLED")
+            .env_remove("SESSION_MEMORY_INJECT")
             .current_dir(&home_link)
             .assert()
             .failure();
