@@ -1,11 +1,17 @@
+use std::collections::HashSet;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::cjk;
 use crate::config::{
-    ConfigError, MemoryRecord, MAX_CAPSULES_PER_BRANCH, MAX_CAPSULES_TOTAL, MAX_CAPSULE_CHARS,
+    ConfigError, HandoffCard, MemoryRecord, MAX_CAPSULES_PER_BRANCH, MAX_CAPSULES_TOTAL,
+    MAX_CAPSULE_CHARS, MAX_HANDOFF_CHARS, MAX_REFERENCED_FILES,
 };
 use crate::hygiene;
-use crate::store::{set_db_perms, sha256_hex, tx_imm, MemoryStore, StoreError, UpsertOutcome};
+use crate::store::{
+    san_many, set_db_perms, sha256_hex, tx_imm, MemoryStore, ReplaceHandoffInput, StoreError,
+    UpsertOutcome, UPSERT_SQL,
+};
 
 pub(crate) const MEMORY_SCHEMA_V3_SQL: &str = "\
 CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL CHECK(scope IN ('repo_durable','branch_ephemeral','handoff_checkpoint')), kind TEXT NOT NULL CHECK(kind IN ('habit','gotcha','branch_state','note','capsule')), branch TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','cold')), origin TEXT NOT NULL CHECK(origin IN ('mcp_handoff','mcp_pin','cli_note','telemetry')), source_harness TEXT NOT NULL, source_session TEXT, anchor_commit TEXT, referenced_files TEXT NOT NULL DEFAULT '[]', seen_count INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_verified_at INTEGER NOT NULL, UNIQUE(scope, branch, kind, content_hash));
@@ -72,6 +78,106 @@ ON CONFLICT(scope,branch,kind,content_hash) DO UPDATE SET
     updated_at=excluded.updated_at,
     last_verified_at=excluded.last_verified_at
 RETURNING id";
+
+/// Write strategy for `memory_handoff` and `session-memory handoff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HandoffMode {
+    #[default]
+    Replace,
+    Merge,
+}
+
+impl HandoffMode {
+    /// Parse an optional mode string (`replace` or `merge`), defaulting to `Replace`.
+    pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("replace") => Ok(Self::Replace),
+            Some("merge") => Ok(Self::Merge),
+            Some(other) => Err(format!("Invalid mode: {other} (expected replace or merge)")),
+        }
+    }
+}
+
+fn union_dedup(
+    first: &[String],
+    second: &[String],
+    drop_set: Option<&HashSet<&str>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in first {
+        let t = item.trim();
+        if t.is_empty() || drop_set.is_some_and(|ds| ds.contains(t)) {
+            continue;
+        }
+        if seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    for item in second {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn card_chars(card: &HandoffCard) -> usize {
+    card.goal.trim().chars().count()
+        + card
+            .completed
+            .iter()
+            .chain(&card.blockers)
+            .chain(&card.next_steps)
+            .map(|s| s.trim().chars().count())
+            .sum::<usize>()
+}
+
+fn format_handoff_ground_truth(card: &HandoffCard, files: &[String]) -> String {
+    let mut out = format!(
+        "goal ({} chars): {}\n",
+        card.goal.chars().count(),
+        card.goal
+    );
+    for (label, items) in [
+        ("completed", card.completed.as_slice()),
+        ("blockers", card.blockers.as_slice()),
+        ("next_steps", card.next_steps.as_slice()),
+        ("referenced_files", files),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{label}:\n"));
+        for (idx, item) in items.iter().enumerate() {
+            out.push_str(&format!("  {}. {item}\n", idx + 1));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn merge_cards(old: &HandoffCard, new: &HandoffCard) -> HandoffCard {
+    let goal = if new.goal.is_empty() {
+        old.goal.clone()
+    } else if old.goal.is_empty() || old.goal == new.goal || new.goal.contains(&old.goal) {
+        new.goal.clone()
+    } else if old.goal.contains(&new.goal) {
+        old.goal.clone()
+    } else {
+        format!("{}; {}", old.goal, new.goal)
+    };
+    let done_set: HashSet<&str> = new.completed.iter().map(String::as_str).collect();
+    HandoffCard {
+        goal,
+        completed: union_dedup(&old.completed, &new.completed, None),
+        blockers: union_dedup(&old.blockers, &new.blockers, Some(&done_set)),
+        next_steps: union_dedup(&old.next_steps, &new.next_steps, Some(&done_set)),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpsertCapsuleInput {
@@ -279,5 +385,96 @@ impl MemoryStore {
         let q = "WHERE scope='branch_ephemeral' AND kind='capsule' AND branch=?1 AND status='active' ORDER BY updated_at DESC, id DESC LIMIT ?2";
         let lim = limit as i64;
         self.query_mem(q, &[&branch, &lim])
+    }
+
+    /// Save a handoff card using `Replace` (overwrite) or atomic `Merge` (union with active card).
+    pub fn save_handoff(
+        &mut self,
+        i: &ReplaceHandoffInput,
+        mode: HandoffMode,
+    ) -> Result<UpsertOutcome, StoreError> {
+        if mode == HandoffMode::Replace {
+            return self.replace_handoff(i);
+        }
+        let (g, mut red) = hygiene::sanitize_content(i.card.goal.trim());
+        let incoming = HandoffCard {
+            goal: g.trim().into(),
+            completed: san_many(&i.card.completed, &mut red),
+            blockers: san_many(&i.card.blockers, &mut red),
+            next_steps: san_many(&i.card.next_steps, &mut red),
+        };
+        let in_files = hygiene::sanitize_referenced_files(&i.referenced_files);
+        let cjk_enabled = self.cjk_bigram_fts();
+        let db_path = self.db_path().to_path_buf();
+
+        let tx = tx_imm(self.conn_mut())?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT content, referenced_files FROM memories WHERE scope='handoff_checkpoint' AND branch=?1 AND status='active' ORDER BY updated_at DESC, id DESC LIMIT 1",
+                [&i.branch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let (merged, final_files) = match existing {
+            None => (incoming, in_files),
+            Some((old_json, old_files_json)) => {
+                let old_card: HandoffCard =
+                    serde_json::from_str(&old_json).unwrap_or_else(|_| HandoffCard {
+                        goal: old_json.trim().to_string(),
+                        completed: Vec::new(),
+                        blockers: Vec::new(),
+                        next_steps: Vec::new(),
+                    });
+                let old_files: Vec<String> =
+                    serde_json::from_str(&old_files_json).unwrap_or_default();
+                let mut files =
+                    hygiene::sanitize_referenced_files(&union_dedup(&old_files, &in_files, None));
+                files.truncate(MAX_REFERENCED_FILES);
+                (merge_cards(&old_card, &incoming), files)
+            }
+        };
+
+        let actual = card_chars(&merged);
+        if actual > MAX_HANDOFF_CHARS {
+            return Err(StoreError::HandoffTooLong {
+                actual,
+                max: MAX_HANDOFF_CHARS,
+                ground_truth: format_handoff_ground_truth(&merged, &final_files),
+            });
+        }
+
+        let js = serde_json::to_string(&merged)?;
+        let fj = serde_json::to_string(&final_files)?;
+        let hash = sha256_hex(&js);
+        tx.execute(
+            "UPDATE memories SET status='cold',updated_at=?1 WHERE scope='handoff_checkpoint' AND branch=?2 AND status='active'",
+            params![i.now, &i.branch],
+        )?;
+        let id: i64 = tx.query_row(
+            UPSERT_SQL,
+            params![
+                "handoff_checkpoint",
+                "branch_state",
+                &i.branch,
+                &js,
+                &hash,
+                "mcp_handoff",
+                &i.source_harness,
+                i.source_session.as_deref(),
+                i.anchor_commit.as_deref(),
+                &fj,
+                0i64,
+                i.now
+            ],
+            |r| r.get(0),
+        )?;
+        sync_cjk_bigram_tx(&tx, cjk_enabled, id, &js, &final_files)?;
+        tx.commit()?;
+        set_db_perms(&db_path);
+        Ok(UpsertOutcome {
+            id,
+            redacted_count: red,
+        })
     }
 }

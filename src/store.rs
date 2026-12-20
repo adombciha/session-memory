@@ -22,7 +22,7 @@ const QUOTA_EVICT_BATCH_SIZE: i64 = 25;
 const COLS: &str = "id,scope,kind,branch,content,content_hash,status,origin,source_harness,source_session,anchor_commit,referenced_files,seen_count,pinned,created_at,updated_at,last_verified_at";
 const INJ_COLS: &str =
     "id,ts,harness,session_id,branch,trigger,record_ids,scores,est_tokens,latency_ms";
-const UPSERT_SQL: &str = "INSERT INTO memories (scope,kind,branch,content,content_hash,status,origin,source_harness,source_session,anchor_commit,referenced_files,seen_count,pinned,created_at,updated_at,last_verified_at) VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,1,?11,?12,?12,?12) ON CONFLICT(scope,branch,kind,content_hash) DO UPDATE SET status='active',origin=excluded.origin,source_harness=excluded.source_harness,source_session=COALESCE(excluded.source_session,memories.source_session),anchor_commit=COALESCE(excluded.anchor_commit,memories.anchor_commit),referenced_files=excluded.referenced_files,seen_count=memories.seen_count+1,pinned=MAX(memories.pinned,excluded.pinned),updated_at=excluded.updated_at,last_verified_at=excluded.last_verified_at RETURNING id";
+pub(crate) const UPSERT_SQL: &str = "INSERT INTO memories (scope,kind,branch,content,content_hash,status,origin,source_harness,source_session,anchor_commit,referenced_files,seen_count,pinned,created_at,updated_at,last_verified_at) VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,1,?11,?12,?12,?12) ON CONFLICT(scope,branch,kind,content_hash) DO UPDATE SET status='active',origin=excluded.origin,source_harness=excluded.source_harness,source_session=COALESCE(excluded.source_session,memories.source_session),anchor_commit=COALESCE(excluded.anchor_commit,memories.anchor_commit),referenced_files=excluded.referenced_files,seen_count=memories.seen_count+1,pinned=MAX(memories.pinned,excluded.pinned),updated_at=excluded.updated_at,last_verified_at=excluded.last_verified_at RETURNING id";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -34,6 +34,12 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("Config error: {0}")]
     Config(#[from] ConfigError),
+    #[error("merged handoff exceeds {max} chars ({actual}); nothing was saved or trimmed — present this ground truth for the user to prune:\n{ground_truth}")]
+    HandoffTooLong {
+        actual: usize,
+        max: usize,
+        ground_truth: String,
+    },
 }
 impl StoreError {
     pub fn is_busy(&self) -> bool {
@@ -493,7 +499,7 @@ impl MemoryStore {
 pub(crate) fn tx_imm(c: &mut Connection) -> R<Transaction<'_>> {
     Ok(c.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
-fn san_many(xs: &[String], red: &mut usize) -> Vec<String> {
+pub(crate) fn san_many(xs: &[String], red: &mut usize) -> Vec<String> {
     xs.iter()
         .filter_map(|s| {
             let (c, n) = hygiene::sanitize_content(s.trim());

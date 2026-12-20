@@ -2,7 +2,7 @@
 
 [English](./README.md)
 
-**狀態：** 已發布 `v0.3.0`（純本機單一執行檔 Rust 實作，支援 0-token transcript 擷取、rolling prompt capsules、Claude `PreCompact` 與選配 CJK bigram FTS5）。
+**狀態：** 已發布 `v0.3.1`（純本機單一執行檔 Rust 實作，支援 0-token transcript 擷取、rolling prompt capsules、Claude `PreCompact`、選配 CJK bigram FTS5 與原子交接卡合併）。
 
 純本機、單一執行檔的 Rust 記憶工具（`session-memory`），讓 **Claude Code**、**Codex CLI** 與 **Antigravity CLI（`agy`）** 在記憶體有限的開發機上共用每個資料夾與 branch 的工作脈絡——不需要背景 daemon、不需要 Docker 容器、不需要本地 LLM 服務，也不會在專案目錄留下任何檔案。
 
@@ -55,6 +55,7 @@ Claude Code 的 `PreCompact` hook（`session-memory hook claude pre-compact`，�
 | `session-memory pause [--off]` | 建立或移除全域暫停標記 |
 | `session-memory hooks print [--shadow]` | 印出三套 harness 的 JSON／TOML 設定片段（支援 `--shadow` 模式） |
 | `session-memory reindex [--cjk-bigram \| --clear]` | 重建或清除選配的 `memories_cjk_fts` CJK bigram FTS5 索引 |
+| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...]` | 建立或原子合併當前 branch 的交接卡 |
 
 ### MCP 工具（`stdio` JSON-RPC 2.0）
 
@@ -64,7 +65,7 @@ Claude Code 的 `PreCompact` hook（`session-memory hook claude pre-compact`，�
 | --- | --- |
 | `memory_bootstrap` | 按需取得 Turn-1 參考脈絡區塊 |
 | `memory_search` | 搜尋習慣、踩坑紀錄與 handoff（`limit` 1..=5、`<=800` tokens） |
-| `memory_handoff` | 覆寫當前 branch 的交接卡（各欄位字元加總 `<=1200` 字元） |
+| `memory_handoff` | 覆寫或原子合併（`mode: "replace" \| "merge"`）當前 branch 的交接卡（各欄位字元加總 `<=1200` 字元） |
 | `memory_pin` | 寫入習慣、踩坑紀錄或筆記（`<=800` 字元；寫入 `pinned=0`，`pinned=1` 保留給人類 CLI） |
 
 ## 建置、測試與安裝方式
@@ -93,3 +94,4 @@ install -m 0755 target/release/session-memory ~/.local/bin/session-memory
 *   **`v0.1.0`（已發布）：** 核心儲存引擎、批次 git 快照、過期檢查、寫入前清理、`claude`／`codex`／`agy` hook adapters、`stdio` MCP server、12 項維運 CLI 指令與 `hooks print [--shadow]`。
 *   **`v0.2.0`（已發布）：** Schema `v2` 遷移、跨 `claude`／`codex`／`agy` 的增量 JSONL transcript 擷取與 `Ctrl+C` 補掃描、自動習慣升級、`(error -> fix)` 踩坑挖掘，以及不覆寫手動交接卡的 branch 活動快照。
 *   **`v0.3.0`（已發布）：** Schema `v3` 遷移、rolling prompt capsules（`8`/branch 與 `64`/工作區環狀緩衝區、Turn-1 `<=90`-token `[capsule]` 顯示、Tier-2 檢索）、Claude `PreCompact` fail-open 寫入（`hook claude pre-compact`），以及選配的寫入期 CJK bigram FTS5（`cjk_bigram_fts` 與 `reindex`）。
+*   **`v0.3.1`（已發布）：** 原子 `memory_handoff(mode="merge")`、CLI `session-memory handoff [--merge]`，與可攜式 `skills/memory-cooking/SKILL.md`（無交接卡時建立新卡，已有交接卡時自動走合併模式；超過 `1200` 字元不靜默裁切，改回傳完整合併 ground truth 供使用者決定刪減）。

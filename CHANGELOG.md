@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-20
+
+### Added
+
+- **Atomic handoff merging (`store_v3`, `store`, `mcp`):**
+  - Added `HandoffMode` (`Replace` / `Merge`) and `MemoryStore::save_handoff` inside a single `BEGIN IMMEDIATE` transaction so concurrent sessions can merge onto the active branch handoff without losing each other's items (union-deduping `completed`/`blockers`/`next_steps`/`referenced_files`, dropping newly completed items from old `blockers`/`next_steps`, and never silently trimming items above `1200` chars — returning `StoreError::HandoffTooLong` with the full merged ground truth for the user to prune while leaving the active card untouched).
+  - Extended MCP `memory_handoff` with optional `mode: "replace" | "merge"` (default `"replace"`).
+- **CLI `handoff` command (`cli`, `cli_ops`):**
+  - Added `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...]`.
+- **Portable `memory-cooking` skill (`skills/memory-cooking/SKILL.md`):**
+  - Added a cross-harness skill implementing the single-command flow: create an initial handoff when the branch has none, run `memory_handoff(mode="merge")` when an active handoff exists, distill durable `memory_pin` entries, and clean up confirmed noisy unpinned telemetry.
+- **Integration tests (`tests/handoff_merge.rs`):**
+  - Covers empty-branch creation, non-empty merge deduplication and completion clearing, no-silent-drop overflow ground-truth output and atomic rollback, concurrent merges, MCP `mode="merge"` / invalid mode handling, and CLI `handoff --merge`.
+
+### Changed
+
+- Bumped `Cargo.toml` version and MCP `serverInfo.version` to `0.3.1`.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

@@ -8,7 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::adapters::{self, agy};
 use crate::cli_ops::{
-    cmd_doctor, cmd_gc, cmd_hooks_print, cmd_pause, cmd_reindex, em, open_ws, reg_touch,
+    cmd_doctor, cmd_gc, cmd_handoff, cmd_hooks_print, cmd_pause, cmd_reindex, em, open_ws,
+    reg_touch,
 };
 use crate::config::{
     self, Config, DiagEvent, HarnessKind, HookPhase, MemoryKind, MemoryOrigin, MemoryScope,
@@ -135,6 +136,23 @@ pub enum Commands {
         cjk_bigram: bool,
         #[arg(long, conflicts_with = "cjk_bigram")]
         clear: bool,
+    },
+    /// Save or atomically merge the active branch handoff card
+    Handoff {
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        merge: bool,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long = "done")]
+        completed: Vec<String>,
+        #[arg(long = "blocker")]
+        blockers: Vec<String>,
+        #[arg(long = "next")]
+        next_steps: Vec<String>,
+        #[arg(long = "file")]
+        files: Vec<String>,
     },
 }
 
@@ -423,6 +441,23 @@ pub fn run_command(cmd: Commands) -> Result<(), String> {
             HooksSubcommand::Print { shadow } => cmd_hooks_print(shadow),
         },
         Commands::Reindex { cjk_bigram, clear } => cmd_reindex(cjk_bigram, clear),
+        Commands::Handoff {
+            goal,
+            merge,
+            branch,
+            completed,
+            blockers,
+            next_steps,
+            files,
+        } => cmd_handoff(
+            &goal,
+            merge,
+            branch.as_deref(),
+            completed,
+            blockers,
+            next_steps,
+            &files,
+        ),
     }
 }
 

@@ -2,10 +2,15 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use crate::config::{self, Config, DiagEvent};
+use crate::config::{
+    self, Config, DiagEvent, HandoffCard, MAX_HANDOFF_CHARS, MAX_REFERENCED_FILES,
+    MAX_REFERENCED_FILE_CHARS,
+};
 use crate::git::{self, WorkspaceInfo};
+use crate::hygiene;
 use crate::retrieve;
-use crate::store::{self, MemoryStore, OpenMode, StoreError};
+use crate::store::{self, MemoryStore, OpenMode, ReplaceHandoffInput, StoreError};
+use crate::store_v3::HandoffMode;
 
 pub(crate) fn em<T, E: Display>(r: Result<T, E>, m: &str) -> Result<T, String> {
     r.map_err(|e| format!("{m}: {e}"))
@@ -214,5 +219,88 @@ pub(crate) fn cmd_reindex(cjk_bigram: bool, clear: bool) -> Result<(), String> {
     } else {
         println!("已清除 CJK bigram 索引（cjk_fts_ready=0）");
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_handoff(
+    goal: &str,
+    merge: bool,
+    branch_arg: Option<&str>,
+    completed: Vec<String>,
+    blockers: Vec<String>,
+    next_steps: Vec<String>,
+    files: &[String],
+) -> Result<(), String> {
+    let trimmed_goal = goal.trim();
+    if trimmed_goal.is_empty() {
+        return Err("goal 不可為空".into());
+    }
+    if files.len() > MAX_REFERENCED_FILES
+        || files
+            .iter()
+            .any(|f| f.chars().count() > MAX_REFERENCED_FILE_CHARS)
+    {
+        return Err(format!(
+            "--file 須 <= {MAX_REFERENCED_FILES} 筆且每筆 <= {MAX_REFERENCED_FILE_CHARS} 字元"
+        ));
+    }
+    let extra_chars: usize = completed
+        .iter()
+        .chain(&blockers)
+        .chain(&next_steps)
+        .map(|s| s.trim().chars().count())
+        .sum();
+    let total_chars = trimmed_goal.chars().count() + extra_chars;
+    if total_chars > MAX_HANDOFF_CHARS {
+        return Err(format!(
+            "交接卡長度超過 {MAX_HANDOFF_CHARS} 字元（目前 {total_chars}）"
+        ));
+    }
+    let (dd, ws, mut st) = open_ws(OpenMode::Write, false)?;
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home = dirs::home_dir().map(|p| canon(&p));
+    let (mr, cwd, root) = (canon(&ws.main_root), canon(&ws.canon_cwd), Path::new("/"));
+    if mr == root || cwd == root || home.is_some_and(|h| mr == h || cwd == h) {
+        return Err("拒絕在 $HOME 或 / 目錄寫入交接卡".into());
+    }
+    let explicit_branch = branch_arg.map(str::trim).filter(|s| !s.is_empty());
+    if ws.is_detached && explicit_branch.is_none() {
+        return Err("detached HEAD 狀態下請使用 --branch 指定目標分支".into());
+    }
+    let branch = explicit_branch.unwrap_or(&ws.branch).to_string();
+    let mode = if merge {
+        HandoffMode::Merge
+    } else {
+        HandoffMode::Replace
+    };
+    let card = HandoffCard {
+        goal: trimmed_goal.to_string(),
+        completed,
+        blockers,
+        next_steps,
+    };
+    let now = config::now_unix_secs();
+    let out = em(
+        st.save_handoff(
+            &ReplaceHandoffInput {
+                branch: branch.clone(),
+                card,
+                source_harness: "cli".into(),
+                source_session: None,
+                anchor_commit: ws.head_sha.clone(),
+                referenced_files: hygiene::sanitize_referenced_files(files),
+                now,
+            },
+            mode,
+        ),
+        "寫入交接卡失敗",
+    )?;
+    reg_touch(&dd, &ws, now)?;
+    let action = if merge { "已合併" } else { "已儲存" };
+    println!(
+        "{action}交接卡 [mem:{}] branch={branch}（已遮罩 {} 處敏感內容）",
+        out.id, out.redacted_count
+    );
     Ok(())
 }

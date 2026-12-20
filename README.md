@@ -2,7 +2,7 @@
 
 [繁體中文](./README.zh-TW.md)
 
-**Status:** `v0.3.0` shipped (local single-binary Rust implementation with zero-token transcript capture, rolling prompt capsules, Claude `PreCompact` flushing, and optional CJK bigram FTS5).
+**Status:** `v0.3.1` shipped (local single-binary Rust implementation with zero-token transcript capture, rolling prompt capsules, Claude `PreCompact` flushing, optional CJK bigram FTS5, and atomic handoff merging).
 
 A local-only, single-binary Rust memory tool (`session-memory`) that gives **Claude Code**, **Codex CLI**, and **Antigravity CLI (`agy`)** shared per-folder and per-branch continuity on memory-constrained workstations — with no background daemon, no Docker containers, no local LLM server, and zero files written inside project repositories.
 
@@ -55,6 +55,7 @@ Claude Code's `PreCompact` hook (`session-memory hook claude pre-compact`, alias
 | `session-memory pause [--off]` | Create or remove the global pause marker |
 | `session-memory hooks print [--shadow]` | Print JSON/TOML snippets for all three harnesses (optionally in shadow mode) |
 | `session-memory reindex [--cjk-bigram \| --clear]` | Rebuild or clear the optional `memories_cjk_fts` CJK bigram FTS5 index |
+| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...]` | Save or atomically merge the active branch handoff card |
 
 ### MCP Tools (`stdio` JSON-RPC 2.0)
 
@@ -64,7 +65,7 @@ Claude Code's `PreCompact` hook (`session-memory hook claude pre-compact`, alias
 | --- | --- |
 | `memory_bootstrap` | Return the Turn-1 advisory context block on demand |
 | `memory_search` | Search habits, gotchas, and handoffs (`limit` 1..=5, `<=800` tokens) |
-| `memory_handoff` | Replace the active branch handoff card (`<=1200` chars across card fields) |
+| `memory_handoff` | Replace or atomically merge (`mode: "replace" \| "merge"`) the active branch handoff card (`<=1200` chars across card fields) |
 | `memory_pin` | Save a habit, gotcha, or note (`<=800` chars; writes `pinned=0`, reserving `pinned=1` for human CLI) |
 
 ## Build, Test & Install
@@ -93,3 +94,4 @@ install -m 0755 target/release/session-memory ~/.local/bin/session-memory
 *   **`v0.1.0` (Shipped):** Core storage engine, batched git snapshots, staleness witnesses, pre-write hygiene, `claude`/`codex`/`agy` hook adapters, `stdio` MCP server, 12-command operator CLI, and `hooks print [--shadow]`.
 *   **`v0.2.0` (Shipped):** Schema `v2` migration, incremental JSONL transcript capture across `claude`/`codex`/`agy` with `Ctrl+C` catch-up, automatic habit promotion, `(error -> fix)` gotcha mining, and non-clobbering branch activity snapshots surfaced in Turn-1 bootstrap.
 *   **`v0.3.0` (Shipped):** Schema `v3` migration, rolling prompt capsules (`8`/branch & `64`/workspace ring buffer, `<=90`-token Turn-1 `[capsule]` surfacing, Tier-2 search), Claude `PreCompact` fail-open flushing (`hook claude pre-compact`), and optional write-time CJK bigram FTS5 (`cjk_bigram_fts` + `reindex`).
+*   **`v0.3.1` (Shipped):** Atomic `memory_handoff(mode="merge")`, CLI `session-memory handoff [--merge]`, and portable `skills/memory-cooking/SKILL.md` (empty branch creates initial handoff; non-empty branch runs merge mode; merges exceeding `1200` chars never silently drop items and return the full merged ground truth for the user to prune).
