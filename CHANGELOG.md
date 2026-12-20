@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Handoff merge drop list (`store_v3`, `store`, `mcp`, `cli`, `cli_ops`):** merge 現在可帶 drop list，明確拿掉目前交接卡上的既有項目。CLI 用可重複的 `--drop`，MCP `memory_handoff` 用 `drop` 陣列。
+  - 比對規則與 merge 去重相同：去掉頭尾空白後全文相同。drop 同時套用在舊卡的 completed、blockers、next_steps；新傳入的項目一律保留，goal 與 `referenced_files` 不受影響。
+  - drop 在 1200 字元檢查之前套用，可以用它把過長的卡片刪減到上限以內。
+  - 沒對到的項目不算錯誤，會在 CLI 輸出與 MCP 回應中列出（`HandoffOutcome::unmatched_drops`）。空字串與重複的項目會被忽略。
+  - replace 搭配非空的 drop list 會被拒絕（新的 `StoreError::DropListNeedsMerge`），而且什麼都不存。
+
 ### Changed
 
+- `MemoryStore::save_handoff` 多接一個 drop list 參數，回傳 `HandoffOutcome`（`id`、`redacted_count`、`unmatched_drops`）。
 - **MCP `memory_handoff` on detached HEAD (`git`, `cli_ops`, `mcp`):** 現在可帶明確的 `branch` 寫入，規則與 CLI `--branch` 相同。空白的 `branch` 視為未指定，沒有 `branch` 時仍拒絕且不寫入任何資料。這條規則集中在 `WorkspaceInfo::handoff_branch`，CLI 與 MCP 共用。
 
 ### Tests

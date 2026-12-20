@@ -231,6 +231,7 @@ pub(crate) fn cmd_handoff(
     blockers: Vec<String>,
     next_steps: Vec<String>,
     files: &[String],
+    drops: Vec<String>,
 ) -> Result<(), String> {
     let trimmed_goal = goal.trim();
     if trimmed_goal.is_empty() {
@@ -291,6 +292,7 @@ pub(crate) fn cmd_handoff(
                 now,
             },
             mode,
+            &drops,
         ),
         "寫入交接卡失敗",
     )?;
@@ -300,5 +302,11 @@ pub(crate) fn cmd_handoff(
         "{action}交接卡 [mem:{}] branch={branch}（已遮罩 {} 處敏感內容）",
         out.id, out.redacted_count
     );
+    if !out.unmatched_drops.is_empty() {
+        println!(
+            "未在交接卡上找到要拿掉的項目：{}",
+            out.unmatched_drops.join("、")
+        );
+    }
     Ok(())
 }

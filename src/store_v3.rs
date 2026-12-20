@@ -160,7 +160,38 @@ fn format_handoff_ground_truth(card: &HandoffCard, files: &[String]) -> String {
     out.trim_end().to_string()
 }
 
-fn merge_cards(old: &HandoffCard, new: &HandoffCard) -> HandoffCard {
+/// Result of `save_handoff`: the new row id plus any drop-list items that matched nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffOutcome {
+    pub id: i64,
+    pub redacted_count: usize,
+    pub unmatched_drops: Vec<String>,
+}
+
+impl HandoffOutcome {
+    /// MCP message suffix naming drop-list items that were not on the card (empty if none).
+    pub fn unmatched_note(&self) -> String {
+        match self.unmatched_drops.as_slice() {
+            [] => String::new(),
+            xs => format!("; drop items not on the card: {}", xs.join(" | ")),
+        }
+    }
+}
+
+fn unmatched_drops(old: &HandoffCard, drops: &[String]) -> Vec<String> {
+    let on_card: HashSet<&str> = [&old.completed, &old.blockers, &old.next_steps]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim())
+        .collect();
+    drops
+        .iter()
+        .filter(|d| !on_card.contains(d.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn merge_cards(old: &HandoffCard, new: &HandoffCard, drops: &HashSet<&str>) -> HandoffCard {
     let goal = if new.goal.is_empty() {
         old.goal.clone()
     } else if old.goal.is_empty() || old.goal == new.goal || new.goal.contains(&old.goal) {
@@ -170,10 +201,11 @@ fn merge_cards(old: &HandoffCard, new: &HandoffCard) -> HandoffCard {
     } else {
         format!("{}; {}", old.goal, new.goal)
     };
-    let done_set: HashSet<&str> = new.completed.iter().map(String::as_str).collect();
+    let mut done_set: HashSet<&str> = new.completed.iter().map(String::as_str).collect();
+    done_set.extend(drops);
     HandoffCard {
         goal,
-        completed: union_dedup(&old.completed, &new.completed, None),
+        completed: union_dedup(&old.completed, &new.completed, Some(drops)),
         blockers: union_dedup(&old.blockers, &new.blockers, Some(&done_set)),
         next_steps: union_dedup(&old.next_steps, &new.next_steps, Some(&done_set)),
     }
@@ -392,10 +424,25 @@ impl MemoryStore {
         &mut self,
         i: &ReplaceHandoffInput,
         mode: HandoffMode,
-    ) -> Result<UpsertOutcome, StoreError> {
+        drop_list: &[String],
+    ) -> Result<HandoffOutcome, StoreError> {
         if mode == HandoffMode::Replace {
-            return self.replace_handoff(i);
+            if drop_list.iter().any(|d| !d.trim().is_empty()) {
+                return Err(StoreError::DropListNeedsMerge);
+            }
+            let o = self.replace_handoff(i)?;
+            return Ok(HandoffOutcome {
+                id: o.id,
+                redacted_count: o.redacted_count,
+                unmatched_drops: Vec::new(),
+            });
         }
+        let mut seen = HashSet::new();
+        let drops: Vec<String> = san_many(drop_list, &mut 0)
+            .into_iter()
+            .filter(|d| seen.insert(d.clone()))
+            .collect();
+        let drop_set: HashSet<&str> = drops.iter().map(String::as_str).collect();
         let (g, mut red) = hygiene::sanitize_content(i.card.goal.trim());
         let incoming = HandoffCard {
             goal: g.trim().into(),
@@ -416,8 +463,8 @@ impl MemoryStore {
             )
             .optional()?;
 
-        let (merged, final_files) = match existing {
-            None => (incoming, in_files),
+        let (merged, final_files, unmatched) = match existing {
+            None => (incoming, in_files, drops.clone()),
             Some((old_json, old_files_json)) => {
                 let old_card: HandoffCard =
                     serde_json::from_str(&old_json).unwrap_or_else(|_| HandoffCard {
@@ -431,7 +478,12 @@ impl MemoryStore {
                 let mut files =
                     hygiene::sanitize_referenced_files(&union_dedup(&old_files, &in_files, None));
                 files.truncate(MAX_REFERENCED_FILES);
-                (merge_cards(&old_card, &incoming), files)
+                let unmatched = unmatched_drops(&old_card, &drops);
+                (
+                    merge_cards(&old_card, &incoming, &drop_set),
+                    files,
+                    unmatched,
+                )
             }
         };
 
@@ -472,9 +524,10 @@ impl MemoryStore {
         sync_cjk_bigram_tx(&tx, cjk_enabled, id, &js, &final_files)?;
         tx.commit()?;
         set_db_perms(&db_path);
-        Ok(UpsertOutcome {
+        Ok(HandoffOutcome {
             id,
             redacted_count: red,
+            unmatched_drops: unmatched,
         })
     }
 }

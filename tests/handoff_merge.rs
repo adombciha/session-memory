@@ -82,6 +82,7 @@ fn merge_on_empty_branch_creates_initial_handoff_and_merges_non_empty() {
                 100,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect("initial merge");
 
@@ -98,6 +99,7 @@ fn merge_on_empty_branch_creates_initial_handoff_and_merges_non_empty() {
                 200,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect("second merge");
     assert_ne!(first.id, second.id);
@@ -145,6 +147,7 @@ fn merge_overflow_preserves_active_card_and_returns_full_ground_truth() {
                 100,
             ),
             HandoffMode::Replace,
+            &[],
         )
         .expect("seed");
     let before = store
@@ -166,6 +169,7 @@ fn merge_overflow_preserves_active_card_and_returns_full_ground_truth() {
                 200,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect_err("must reject overflow instead of silently dropping completed items");
 
@@ -207,6 +211,7 @@ fn concurrent_merges_preserve_items_from_both_sessions() {
         .save_handoff(
             &make_input("main", "Shared goal", &[], &[], &["base-step"], &[], 100),
             HandoffMode::Replace,
+            &[],
         )
         .expect("seed");
     drop(init_store);
@@ -222,6 +227,7 @@ fn concurrent_merges_preserve_items_from_both_sessions() {
             st.save_handoff(
                 &make_input("main", "Shared goal", &[], &[], &[step], &[], 200 + idx),
                 HandoffMode::Merge,
+                &[],
             )
             .expect("merge");
         }));

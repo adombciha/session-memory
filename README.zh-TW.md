@@ -55,7 +55,7 @@ Claude Code 的 `PreCompact` hook（`session-memory hook claude pre-compact`，�
 | `session-memory pause [--off]` | 建立或移除全域暫停標記 |
 | `session-memory hooks print [--shadow]` | 印出三套 harness 的 JSON／TOML 設定片段（支援 `--shadow` 模式） |
 | `session-memory reindex [--cjk-bigram \| --clear]` | 重建或清除選配的 `memories_cjk_fts` CJK bigram FTS5 索引 |
-| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...]` | 建立或原子合併當前 branch 的交接卡 |
+| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...] [--drop ...]` | 建立或原子合併當前 branch 的交接卡（`--drop` 僅限 merge：拿掉去除頭尾空白後全文相同的既有項目，沒對到的會列出） |
 
 ### MCP 工具（`stdio` JSON-RPC 2.0）
 
@@ -65,7 +65,7 @@ Claude Code 的 `PreCompact` hook（`session-memory hook claude pre-compact`，�
 | --- | --- |
 | `memory_bootstrap` | 按需取得 Turn-1 參考脈絡區塊 |
 | `memory_search` | 搜尋習慣、踩坑紀錄與 handoff（`limit` 1..=5、`<=800` tokens） |
-| `memory_handoff` | 覆寫或原子合併（`mode: "replace" \| "merge"`）當前 branch 的交接卡（各欄位字元加總 `<=1200` 字元） |
+| `memory_handoff` | 覆寫或原子合併（`mode: "replace" \| "merge"`）當前 branch 的交接卡（各欄位字元加總 `<=1200` 字元）；merge 另可帶 `drop`（要拿掉的既有項目，去頭尾空白後全文比對；搭配 replace 會被拒絕） |
 | `memory_pin` | 寫入習慣、踩坑紀錄或筆記（`<=800` 字元；寫入 `pinned=0`，`pinned=1` 保留給人類 CLI） |
 
 ## 建置、測試與安裝方式

@@ -21,6 +21,7 @@ Single command to save, merge, and tidy per-repository `session-memory` state ac
        - Keep still-open `next_steps` and `blockers` from the existing card.
        - Move newly finished items into `completed` (merge mode automatically removes matching entries from the previous `next_steps` / `blockers`).
        - Call MCP `memory_handoff` with `mode: "merge"` (or `session-memory handoff --merge ...`).
+       - To retire a stale item that no new item supersedes, pass it in `drop` (MCP) or `--drop` (CLI): it must equal an existing item after trimming, unmatched entries are reported back, and `drop` is rejected with `mode: "replace"`.
      - If `mode: "merge"` reports an overflow (`> 1200` chars), **NEVER silently drop, auto-truncate, or rewrite items on your own**. Present the full merged ground truth verbatim (with numbered items and char count vs `1200`) to the user, wait for the user to choose what to delete or trim, and only then save the user-approved result with `mode: "replace"` (the prior card stays preserved as `cold`).
 
 3. **Distill durable lessons**

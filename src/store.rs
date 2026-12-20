@@ -40,6 +40,10 @@ pub enum StoreError {
         max: usize,
         ground_truth: String,
     },
+    #[error(
+        "drop list requires merge mode; replace rewrites the whole card and nothing was saved"
+    )]
+    DropListNeedsMerge,
 }
 impl StoreError {
     pub fn is_busy(&self) -> bool {
