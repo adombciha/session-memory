@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::{collections::HashSet, fs, str::FromStr};
 
@@ -11,25 +10,14 @@ use thiserror::Error;
 
 use crate::config::{self, *};
 use crate::hygiene;
+use crate::store_v3::{sync_cjk_bigram_tx, MEMORY_SCHEMA_V3_SQL};
 
-const TOMBSTONE_GC_INTERVAL_SECS: i64 = 86_400;
+pub use crate::store_registry::{
+    get_registry_meta, list_workspaces, quick_check_registry, run_tombstone_gc, upsert_workspace,
+};
+
 const STOP_MAX_STAT_CALLS: usize = 100;
 const QUOTA_EVICT_BATCH_SIZE: i64 = 25;
-
-const MEMORY_SCHEMA_SQL: &str = "\
-CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL CHECK(scope IN ('repo_durable','branch_ephemeral','handoff_checkpoint')), kind TEXT NOT NULL CHECK(kind IN ('habit','gotcha','branch_state','note')), branch TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','cold')), origin TEXT NOT NULL CHECK(origin IN ('mcp_handoff','mcp_pin','cli_note')), source_harness TEXT NOT NULL, source_session TEXT, anchor_commit TEXT, referenced_files TEXT NOT NULL DEFAULT '[]', seen_count INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_verified_at INTEGER NOT NULL, UNIQUE(scope, branch, kind, content_hash));
-CREATE VIRTUAL TABLE memories_fts USING fts5(content, referenced_files, content='memories', content_rowid='id', tokenize='trigram');
-CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, content, referenced_files) VALUES (new.id, new.content, new.referenced_files); END;
-CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, referenced_files) VALUES ('delete', old.id, old.content, old.referenced_files); END;
-CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, referenced_files) VALUES ('delete', old.id, old.content, old.referenced_files); INSERT INTO memories_fts(rowid, content, referenced_files) VALUES (new.id, new.content, new.referenced_files); END;
-CREATE TABLE session_cursors (harness TEXT NOT NULL, session_id TEXT NOT NULL, seeded INTEGER NOT NULL DEFAULT 0, last_seen_at INTEGER NOT NULL, PRIMARY KEY (harness, session_id));
-CREATE TABLE injections (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', trigger TEXT NOT NULL CHECK(trigger IN ('bootstrap','mcp_search')), record_ids TEXT NOT NULL, scores TEXT NOT NULL, est_tokens INTEGER NOT NULL, latency_ms INTEGER NOT NULL);
-PRAGMA user_version = 1;";
-
-const REGISTRY_SCHEMA_SQL: &str = "\
-CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, main_root TEXT NOT NULL, last_seen_at INTEGER NOT NULL, missing_since INTEGER);
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-PRAGMA user_version = 1;";
 
 const COLS: &str = "id,scope,kind,branch,content,content_hash,status,origin,source_harness,source_session,anchor_commit,referenced_files,seen_count,pinned,created_at,updated_at,last_verified_at";
 const INJ_COLS: &str =
@@ -130,6 +118,7 @@ pub struct MemoryStore {
     conn: Connection,
     db_path: PathBuf,
     data_dir: Option<PathBuf>,
+    pub(crate) cjk_bigram_fts: bool,
 }
 
 impl MemoryStore {
@@ -137,13 +126,15 @@ impl MemoryStore {
         Self::open_at(&workspace_dir(dd, ws).join("memory.db"), Some(dd), ws, m)
     }
     pub fn open_at(db: &Path, dd: Option<&Path>, ws: &str, m: OpenMode) -> R<(Self, bool)> {
-        let (conn, created) = open_sqlite(db, dd, ws, m, MEMORY_SCHEMA_SQL)?;
+        let (conn, created) = open_sqlite(db, dd, ws, m, MEMORY_SCHEMA_V3_SQL, true)?;
         let data_dir = dd.map(Path::to_path_buf);
+        let cjk_bigram_fts = dd.is_some_and(|d| Config::load_or_default(d).cjk_bigram_fts);
         Ok((
             Self {
                 conn,
                 db_path: db.into(),
                 data_dir,
+                cjk_bigram_fts,
             },
             created,
         ))
@@ -151,21 +142,28 @@ impl MemoryStore {
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+    pub fn schema_version(&self) -> R<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))?)
     }
     pub fn quick_check(&self) -> R<Vec<String>> {
         qcheck(&self.conn)
     }
-
-    fn exec_tx(&mut self, sql: &str, p: &[&dyn ToSql]) -> R<usize> {
+    pub(crate) fn exec_tx(&mut self, sql: &str, p: &[&dyn ToSql]) -> R<usize> {
         let tx = tx_imm(&mut self.conn)?;
         let n = tx.execute(sql, p)?;
         tx.commit()?;
         set_db_perms(&self.db_path);
         Ok(n)
     }
-    fn query_mem(&self, tail: &str, p: &[&dyn ToSql]) -> R<Vec<MemoryRecord>> {
+    pub(crate) fn query_mem(&self, tail: &str, p: &[&dyn ToSql]) -> R<Vec<MemoryRecord>> {
         let mut s = self
             .conn
             .prepare(&format!("SELECT {COLS} FROM memories {tail}"))?;
@@ -183,7 +181,8 @@ impl MemoryStore {
         } else {
             &i.branch
         };
-        let fj = serde_json::to_string(&hygiene::sanitize_referenced_files(&i.referenced_files))?;
+        let clean_files = hygiene::sanitize_referenced_files(&i.referenced_files);
+        let fj = serde_json::to_string(&clean_files)?;
         let (sc, kn, oc) = (i.scope.as_str(), i.kind.as_str(), i.origin.as_str());
         let (hr, ss, ac) = (
             &*i.source_harness,
@@ -193,7 +192,7 @@ impl MemoryStore {
         let id = self.put(
             [sc, kn, br, c.trim(), oc],
             (hr, ss, ac),
-            &fj,
+            (&fj, &clean_files),
             (i.pinned, i.now, false),
         )?;
         Ok(UpsertOutcome { id, redacted_count })
@@ -209,7 +208,8 @@ impl MemoryStore {
             next_steps: san_many(&i.card.next_steps, &mut red),
         };
         let js = serde_json::to_string(&card)?;
-        let fj = serde_json::to_string(&hygiene::sanitize_referenced_files(&i.referenced_files))?;
+        let clean_files = hygiene::sanitize_referenced_files(&i.referenced_files);
+        let fj = serde_json::to_string(&clean_files)?;
         let (hr, ss, ac) = (
             &*i.source_harness,
             i.source_session.as_deref(),
@@ -222,7 +222,7 @@ impl MemoryStore {
             &js,
             "mcp_handoff",
         ];
-        let id = self.put(a, (hr, ss, ac), &fj, (false, i.now, true))?;
+        let id = self.put(a, (hr, ss, ac), (&fj, &clean_files), (false, i.now, true))?;
         Ok(UpsertOutcome {
             id,
             redacted_count: red,
@@ -233,17 +233,18 @@ impl MemoryStore {
         &mut self,
         a: [&str; 5],
         s: (&str, Option<&str>, Option<&str>),
-        fj: &str,
+        files: (&str, &[String]),
         o: (bool, i64, bool),
     ) -> R<i64> {
-        let (hsh, p) = (sha256_hex(a[3]), i64::from(o.0));
+        let (hsh, p, cjk_enabled) = (sha256_hex(a[3]), i64::from(o.0), self.cjk_bigram_fts);
         let tx = tx_imm(&mut self.conn)?;
         if o.2 {
             let d = "UPDATE memories SET status='cold',updated_at=?1 WHERE scope='handoff_checkpoint' AND branch=?2 AND status='active'";
             tx.execute(d, params![o.1, a[2]])?;
         }
-        let args = params![a[0], a[1], a[2], a[3], hsh, a[4], s.0, s.1, s.2, fj, p, o.1];
+        let args = params![a[0], a[1], a[2], a[3], hsh, a[4], s.0, s.1, s.2, files.0, p, o.1];
         let id = tx.query_row(UPSERT_SQL, args, |r| r.get(0))?;
+        sync_cjk_bigram_tx(&tx, cjk_enabled, id, a[3], files.1)?;
         tx.commit()?;
         set_db_perms(&self.db_path);
         Ok(id)
@@ -489,7 +490,7 @@ impl MemoryStore {
     }
 }
 
-fn tx_imm(c: &mut Connection) -> R<Transaction<'_>> {
+pub(crate) fn tx_imm(c: &mut Connection) -> R<Transaction<'_>> {
     Ok(c.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 fn san_many(xs: &[String], red: &mut usize) -> Vec<String> {
@@ -550,134 +551,36 @@ fn row_to_injection(r: &rusqlite::Row<'_>) -> rusqlite::Result<InjectionAudit> {
     })
 }
 
-/// Upsert a workspace entry in `<data_dir>/registry.sqlite` and clear `missing_since`.
-pub fn upsert_workspace(dd: &Path, ws_id: &str, main_root: &Path, now: i64) -> R<()> {
-    let mut conn = open_reg(dd, OpenMode::Write)?;
-    let tx = tx_imm(&mut conn)?;
-    let q = "INSERT INTO workspaces (workspace_id,main_root,last_seen_at,missing_since) VALUES (?1,?2,?3,NULL) ON CONFLICT(workspace_id) DO UPDATE SET main_root=excluded.main_root,last_seen_at=excluded.last_seen_at,missing_since=NULL";
-    let mr = main_root.to_string_lossy();
-    tx.execute(q, params![ws_id, mr.as_ref(), now])?;
-    tx.commit()?;
-    set_db_perms(&dd.join("registry.sqlite"));
-    Ok(())
-}
-pub fn list_workspaces(dd: &Path) -> R<Vec<WorkspaceEntry>> {
-    list_ws(&open_reg(dd, OpenMode::Read)?, None)
-}
-pub fn get_registry_meta(dd: &Path, key: &str) -> R<Option<String>> {
-    Ok(open_reg(dd, OpenMode::Read)?
-        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-        .optional()?)
-}
-pub fn quick_check_registry(dd: &Path) -> R<Vec<String>> {
-    qcheck(&open_reg(dd, OpenMode::Read)?)
-}
-
-/// Two-phase Tombstone GC across `registry.sqlite` workspaces.
-pub fn run_tombstone_gc(
-    dd: &Path,
-    grace_days: u64,
-    now: i64,
-    throttled: bool,
-    max_stats: Option<usize>,
-    dry: bool,
-    prune: bool,
-) -> R<TombstoneGcReport> {
-    let mut conn = open_reg(dd, if dry { OpenMode::Read } else { OpenMode::Write })?;
-    let lq = "SELECT value FROM meta WHERE key='last_gc_at'";
-    let last = conn
-        .query_row(lq, [], |r| r.get::<_, String>(0))
-        .optional()?
-        .and_then(|s| s.parse::<i64>().ok());
-    if throttled && last.is_some_and(|t| now.saturating_sub(t) < TOMBSTONE_GC_INTERVAL_SECS) {
-        return Ok(TombstoneGcReport {
-            skipped_throttled: true,
-            ..Default::default()
-        });
-    }
-    let grace = (grace_days as i64).saturating_mul(86_400);
-    let (mut rep, mut ops) = (TombstoneGcReport::default(), Vec::new());
-    for e in list_ws(&conn, max_stats)? {
-        rep.inspected += 1;
-        match fs::metadata(&e.main_root) {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if prune || now.saturating_sub(e.missing_since.unwrap_or(now)) >= grace {
-                    rep.purged += 1;
-                    ops.push((2u8, e.workspace_id));
-                } else if e.missing_since.is_none() {
-                    rep.marked_missing += 1;
-                    ops.push((0u8, e.workspace_id));
-                }
-            }
-            Ok(_) if e.missing_since.is_some() => {
-                rep.cleared_missing += 1;
-                ops.push((1u8, e.workspace_id));
-            }
-            _ => {}
-        }
-    }
-    if !dry {
-        let tx = tx_imm(&mut conn)?;
-        for (op, id) in &ops {
-            if *op == 2 {
-                match fs::remove_dir_all(workspace_dir(dd, id)) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
-                }
-            }
-            let q = match op { 0 => "UPDATE workspaces SET missing_since=COALESCE(missing_since,?1) WHERE workspace_id=?2", 1 => "UPDATE workspaces SET missing_since=NULL WHERE workspace_id=?2", _ => "DELETE FROM workspaces WHERE workspace_id=?2" };
-            tx.execute(q, params![now, id])?;
-        }
-        let m = "INSERT INTO meta (key,value) VALUES ('last_gc_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-        tx.execute(m, [now.to_string()])?;
-        tx.commit()?;
-        set_db_perms(&dd.join("registry.sqlite"));
-    }
-    Ok(rep)
-}
-
-fn list_ws(c: &Connection, lim: Option<usize>) -> R<Vec<WorkspaceEntry>> {
-    let l = lim.map_or(String::new(), |n| format!(" LIMIT {n}"));
-    let q = format!("SELECT workspace_id,main_root,last_seen_at,missing_since FROM workspaces ORDER BY last_seen_at ASC,workspace_id ASC{l}");
-    let rows = c
-        .prepare(&q)?
-        .query_map([], |r| {
-            Ok(WorkspaceEntry {
-                workspace_id: r.get(0)?,
-                main_root: r.get(1)?,
-                last_seen_at: r.get(2)?,
-                missing_since: r.get(3)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-fn open_reg(dd: &Path, m: OpenMode) -> R<Connection> {
-    ensure_dir_0700(dd)?;
-    let p = dd.join("registry.sqlite");
-    Ok(open_sqlite(&p, Some(dd), "_registry", m, REGISTRY_SCHEMA_SQL)?.0)
-}
-fn qcheck(conn: &Connection) -> R<Vec<String>> {
+pub(crate) fn qcheck(conn: &Connection) -> R<Vec<String>> {
     let rows = conn
         .prepare("PRAGMA quick_check;")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
-fn try_open_db(db: &Path, m: OpenMode, ddl: &str) -> R<(Connection, bool)> {
+fn try_open_db(db: &Path, m: OpenMode, ddl: &str, is_mem: bool) -> R<(Connection, bool)> {
     let ms = [READ_BUSY_TIMEOUT_MS, WRITE_BUSY_TIMEOUT_MS][m as usize];
     let mut conn = Connection::open(db)?;
     set_db_perms(db);
     conn.execute_batch(&format!("PRAGMA busy_timeout={ms}; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0;"))?;
     let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
     let mut created = false;
-    if conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))? == 0 {
+    let ver = conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))?;
+    if ver == 0 {
         let tx = tx_imm(&mut conn)?;
         if tx.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))? == 0 {
             tx.execute_batch(ddl)?;
             created = true;
         }
         tx.commit()?;
+    } else if is_mem && m == OpenMode::Write {
+        if ver == 1 {
+            crate::store_capture::migrate_memory_v1_to_v2(&mut conn)?;
+        }
+        let cur_ver = conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))?;
+        if cur_ver == 2 {
+            crate::store_v3::migrate_memory_to_v3(&mut conn)?;
+        }
     }
     set_db_perms(db);
     Ok((conn, created))
@@ -685,19 +588,20 @@ fn try_open_db(db: &Path, m: OpenMode, ddl: &str) -> R<(Connection, bool)> {
 fn is_corrupt(err: &StoreError) -> bool {
     matches!(err, StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) || matches!(e.extended_code & 0xFF, 11 | 26))
 }
-fn open_sqlite(
+pub(crate) fn open_sqlite(
     db: &Path,
     dd: Option<&Path>,
     ws: &str,
     m: OpenMode,
     ddl: &str,
+    is_mem: bool,
 ) -> R<(Connection, bool)> {
     if let Some(p) = db.parent() {
         ensure_dir_0700(p)?;
     }
     let (mut busy, mut quar) = (if m == OpenMode::Write { 12u8 } else { 0 }, false);
     loop {
-        match try_open_db(db, m, ddl) {
+        match try_open_db(db, m, ddl, is_mem) {
             Err(ref e) if is_corrupt(e) && !quar => {
                 quar = true;
                 quarantine_corrupt_db(db, dd, ws)?;
@@ -764,7 +668,7 @@ fn quarantine_corrupt_db(db: &Path, dd: Option<&Path>, ws: &str) -> R<()> {
     }
     Ok(())
 }
-fn sha256_hex(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     Sha256::digest(input.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -782,7 +686,7 @@ fn db_bytes(db: &Path) -> u64 {
     file_len(db) + file_len(&sidecar(db, "-wal"))
 }
 #[cfg(unix)]
-fn set_db_perms(db: &Path) {
+pub(crate) fn set_db_perms(db: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let perm = fs::Permissions::from_mode(0o600);
     for sfx in ["", "-wal", "-shm"] {
@@ -793,4 +697,4 @@ fn set_db_perms(db: &Path) {
     }
 }
 #[cfg(not(unix))]
-fn set_db_perms(_: &Path) {}
+pub(crate) fn set_db_perms(_: &Path) {}

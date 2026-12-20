@@ -1,0 +1,7 @@
+{
+  "cwd": "/tmp/session-memory-fixture",
+  "session_id": "claude-precompact-1",
+  "trigger": "manual",
+  "transcript_path": "",
+  "custom_instructions": "Focus on auth token refresh and error handling"
+}

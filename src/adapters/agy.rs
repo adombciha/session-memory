@@ -17,6 +17,26 @@ struct AgyPayload {
     workspace_paths: Vec<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default, alias = "transcript_path")]
+    transcript_path: Option<String>,
+}
+
+/// Resolve the default Antigravity CLI transcript path under `home` if the ID is safe and exists.
+pub fn fallback_transcript_path_under(home: &Path, conversation_id: &str) -> Option<PathBuf> {
+    let trimmed = conversation_id.trim();
+    let safe = sanitize_conversation_id(trimmed).ok()?;
+    if safe != trimmed {
+        return None;
+    }
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(&safe)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    path.is_file().then_some(path)
 }
 
 /// Sanitize an `agy` `conversationId` so marker paths cannot traverse outside `runtime_seeded_dir()`.
@@ -72,6 +92,12 @@ impl HarnessAdapter for AgyAdapter {
     }
 
     fn parse_hook_stdin(&self, phase: HookPhase, raw: &str) -> Result<HookEventV1, AdapterError> {
+        if phase == HookPhase::PreCompact {
+            return Err(AdapterError::UnsupportedPhase {
+                harness: "agy",
+                phase: phase.as_str(),
+            });
+        }
         let payload: AgyPayload = serde_json::from_str(raw)?;
         if payload.conversation_id.trim().is_empty() {
             return Err(AdapterError::MissingField("conversationId"));
@@ -92,6 +118,17 @@ impl HarnessAdapter for AgyAdapter {
             })
             .ok_or(AdapterError::MissingField("cwd"))?;
 
+        let transcript_path = payload
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                dirs::home_dir()
+                    .and_then(|h| fallback_transcript_path_under(&h, &payload.conversation_id))
+            });
+
         Ok(HookEventV1 {
             harness: HarnessKind::Agy,
             phase,
@@ -99,6 +136,8 @@ impl HarnessAdapter for AgyAdapter {
             cwd: resolved_cwd.into(),
             source: None,
             stop_hook_active: false,
+            transcript_path,
+            last_assistant_message: None,
         })
     }
 
@@ -148,10 +187,30 @@ mod tests {
         let from_cwd = adapter
             .parse_hook_stdin(
                 HookPhase::Stop,
-                r#"{"conversationId":"conv-123","cwd":"/tmp/explicit","workspacePaths":["/tmp/ws-one"]}"#,
+                r#"{"conversationId":"conv-123","cwd":"/tmp/explicit","workspacePaths":["/tmp/ws-one"],"transcriptPath":"/tmp/agy.jsonl"}"#,
             )
             .expect("parse explicit cwd");
         assert_eq!(from_cwd.cwd, PathBuf::from("/tmp/explicit"));
+        assert_eq!(
+            from_cwd.transcript_path,
+            Some(PathBuf::from("/tmp/agy.jsonl"))
+        );
+    }
+
+    #[test]
+    fn agy_fallback_transcript_path_rejects_traversal_and_checks_existence() {
+        let dir = TempDir::new().expect("tempdir");
+        assert!(fallback_transcript_path_under(dir.path(), "../evil").is_none());
+        assert!(fallback_transcript_path_under(dir.path(), "conv-missing").is_none());
+        let target = dir
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-ok/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&target, "{}\n").expect("write");
+        assert_eq!(
+            fallback_transcript_path_under(dir.path(), "conv-ok"),
+            Some(target)
+        );
     }
 
     #[test]

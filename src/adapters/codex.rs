@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,12 +15,24 @@ struct CodexStartPayload {
     session_id: String,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    transcript_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodexStopPayload {
     cwd: String,
     session_id: String,
+    #[serde(default)]
+    transcript_path: Option<String>,
+    #[serde(default)]
+    last_assistant_message: Option<String>,
+}
+
+fn non_empty_path(raw: Option<String>) -> Option<PathBuf> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 impl HarnessAdapter for CodexAdapter {
@@ -43,6 +57,8 @@ impl HarnessAdapter for CodexAdapter {
                     cwd: payload.cwd.into(),
                     source: payload.source,
                     stop_hook_active: false,
+                    transcript_path: non_empty_path(payload.transcript_path),
+                    last_assistant_message: None,
                 })
             }
             HookPhase::Stop => {
@@ -60,8 +76,14 @@ impl HarnessAdapter for CodexAdapter {
                     cwd: payload.cwd.into(),
                     source: None,
                     stop_hook_active: false,
+                    transcript_path: non_empty_path(payload.transcript_path),
+                    last_assistant_message: payload.last_assistant_message,
                 })
             }
+            HookPhase::PreCompact => Err(AdapterError::UnsupportedPhase {
+                harness: "codex",
+                phase: phase.as_str(),
+            }),
         }
     }
 
@@ -114,10 +136,12 @@ mod tests {
         let stop = adapter
             .parse_hook_stdin(
                 HookPhase::Stop,
-                r#"{"cwd":"/tmp/demo","session_id":"cx-1"}"#,
+                r#"{"cwd":"/tmp/demo","session_id":"cx-1","transcript_path":"/tmp/cx.jsonl","last_assistant_message":"ok"}"#,
             )
             .expect("parse stop");
         assert_eq!(stop.phase, HookPhase::Stop);
+        assert_eq!(stop.transcript_path, Some(PathBuf::from("/tmp/cx.jsonl")));
+        assert_eq!(stop.last_assistant_message.as_deref(), Some("ok"));
         assert_eq!(adapter.render_stop_response(), "{}");
         assert_eq!(adapter.render_start_response(None), "");
 

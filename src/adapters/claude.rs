@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,6 +15,8 @@ struct ClaudeStartPayload {
     session_id: String,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    transcript_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -21,6 +25,28 @@ struct ClaudeStopPayload {
     session_id: String,
     #[serde(default)]
     stop_hook_active: bool,
+    #[serde(default)]
+    transcript_path: Option<String>,
+    #[serde(default)]
+    last_assistant_message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudePreCompactPayload {
+    cwd: String,
+    session_id: String,
+    #[serde(default)]
+    transcript_path: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    custom_instructions: Option<String>,
+}
+
+fn non_empty_path(raw: Option<String>) -> Option<PathBuf> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 impl HarnessAdapter for ClaudeAdapter {
@@ -45,6 +71,8 @@ impl HarnessAdapter for ClaudeAdapter {
                     cwd: payload.cwd.into(),
                     source: payload.source,
                     stop_hook_active: false,
+                    transcript_path: non_empty_path(payload.transcript_path),
+                    last_assistant_message: None,
                 })
             }
             HookPhase::Stop => {
@@ -62,6 +90,29 @@ impl HarnessAdapter for ClaudeAdapter {
                     cwd: payload.cwd.into(),
                     source: None,
                     stop_hook_active: payload.stop_hook_active,
+                    transcript_path: non_empty_path(payload.transcript_path),
+                    last_assistant_message: payload.last_assistant_message,
+                })
+            }
+            HookPhase::PreCompact => {
+                let payload: ClaudePreCompactPayload = serde_json::from_str(raw)?;
+                if payload.cwd.trim().is_empty() {
+                    return Err(AdapterError::MissingField("cwd"));
+                }
+                if payload.session_id.trim().is_empty() {
+                    return Err(AdapterError::MissingField("session_id"));
+                }
+                Ok(HookEventV1 {
+                    harness: HarnessKind::Claude,
+                    phase,
+                    session_id: payload.session_id,
+                    cwd: payload.cwd.into(),
+                    source: payload.trigger,
+                    stop_hook_active: false,
+                    transcript_path: non_empty_path(payload.transcript_path),
+                    last_assistant_message: payload
+                        .custom_instructions
+                        .filter(|s| !s.trim().is_empty()),
                 })
             }
         }
@@ -128,10 +179,12 @@ mod tests {
         let stop = adapter
             .parse_hook_stdin(
                 HookPhase::Stop,
-                r#"{"cwd":"/tmp/demo","session_id":"s-1","stop_hook_active":true}"#,
+                r#"{"cwd":"/tmp/demo","session_id":"s-1","stop_hook_active":true,"transcript_path":"/tmp/t.jsonl","last_assistant_message":"done"}"#,
             )
             .expect("parse stop");
         assert!(stop.stop_hook_active);
+        assert_eq!(stop.transcript_path, Some(PathBuf::from("/tmp/t.jsonl")));
+        assert_eq!(stop.last_assistant_message.as_deref(), Some("done"));
         assert_eq!(adapter.render_stop_response(), "{}");
         assert_eq!(adapter.render_start_response(None), "");
 

@@ -460,7 +460,10 @@ fn hook_fail_open_on_invalid_json_logs_diag() {
 #[test]
 fn operator_cli_all_12_subcommands() {
     let ctx = EnvCtx::new();
-    assert_eq!(ctx.run_cli(&["--version"]).trim(), "session-memory 0.1.0");
+    assert_eq!(
+        ctx.run_cli(&["--version"]).trim(),
+        format!("session-memory {}", env!("CARGO_PKG_VERSION"))
+    );
 
     ctx.run_cli(&[
         "note",
@@ -576,7 +579,10 @@ fn mcp_stdio_jsonrpc_end_to_end() {
     // Session A: initialize with capabilities.roots -> tools/list -> roots/list round-trip -> validations -> fallback.
     let (mut mcp, init) = McpProc::spawn_init(&ctx, &[], true);
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.1.0");
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     mcp.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     assert_eq!(

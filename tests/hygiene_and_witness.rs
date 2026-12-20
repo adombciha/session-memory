@@ -122,12 +122,20 @@ fn fixture_v1_populated_matches_contract() {
     assert!(!fixtures_dir.join("v1_populated.sqlite-shm").exists());
 
     let tmp = TempDir::new().expect("tempdir");
+    let raw_dst = tmp.path().join("raw_v1.sqlite");
+    fs::copy(&fpath, &raw_dst).expect("copy raw fixture");
+    let raw_ver: i64 = rusqlite::Connection::open(&raw_dst)
+        .expect("open raw")
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("raw user_version");
+    assert_eq!(raw_ver, 1);
+
     let store = open_fixture_copy(&tmp);
     let ver: i64 = store
         .conn()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(ver, 1);
+    assert_eq!(ver, 3);
     assert_eq!(store.quick_check().expect("quick_check"), vec!["ok"]);
 
     let repo_active = store.list_active_repo_durable().expect("repo active");

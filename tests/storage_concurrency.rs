@@ -124,7 +124,7 @@ fn schema_permissions_wal_and_fts5_triggers_work() {
         .conn()
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, 3);
 
     let journal_mode: String = store
         .conn()

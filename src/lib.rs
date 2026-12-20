@@ -1,8 +1,17 @@
 pub mod adapters;
+pub mod capture;
+pub mod capture_capsules;
+pub mod cjk;
 pub mod cli;
+pub mod cli_ops;
 pub mod config;
+pub mod diag;
 pub mod git;
 pub mod hygiene;
 pub mod mcp;
 pub mod retrieve;
+pub mod retrieve_search;
 pub mod store;
+pub mod store_capture;
+pub mod store_registry;
+pub mod store_v3;

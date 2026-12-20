@@ -20,6 +20,11 @@ pub enum AdapterError {
     InvalidField { field: &'static str, reason: String },
     #[error("marker I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("unsupported hook phase `{phase}` for harness `{harness}`")]
+    UnsupportedPhase {
+        harness: &'static str,
+        phase: &'static str,
+    },
 }
 
 /// Unified interface across Claude Code, Codex CLI, and Antigravity CLI (`agy`).
@@ -29,6 +34,9 @@ pub trait HarnessAdapter: Send + Sync {
     fn should_skip_start(&self, event: &HookEventV1) -> bool;
     fn render_start_response(&self, ctx: Option<&str>) -> String;
     fn render_stop_response(&self) -> String;
+    fn render_precompact_response(&self) -> String {
+        "{}".to_string()
+    }
 }
 
 /// Return the concrete adapter implementation for the requested harness.

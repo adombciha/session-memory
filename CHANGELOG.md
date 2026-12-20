@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- **Rolling prompt capsules (`capture_capsules`, `capture_parsers`, `store_v3`, `retrieve`):**
+  - Passively extracts user prompts (`RawPromptEvent`) from Claude, Codex, and `agy` transcripts during `Stop`, Claude `PreCompact`, and `gc` catch-up (with prompt-only session cursor persistence so `byte_offset` advances even without commands or file edits).
+  - Applies non-greedy per-block wrapper stripping (`<session-memory-context>`, `<environment_context>`, `<system-reminder>`, `<INSTRUCTIONS>`), whitespace collapsing, pre-write secret/path redaction (dropping `[REDACTED_PATH]`, `[REDACTED PRIVATE KEY]`, and `<4`-char inputs), delimiter escaping, and `160`-char UTF-8 truncation (`sanitize_capsule_text`).
+  - Stores `MemoryKind::Capsule` (`scope='branch_ephemeral'`, `origin='telemetry'`, `pinned=0`) inside a bounded ring buffer (`8` newest unpinned capsules per branch, `64` per workspace), skipping detached `HEAD` and `$HOME`/`/`.
+  - Surfaces up to `3` recent branch `[capsule]` lines in Turn-1 bootstrap (`<=90` tokens within the `<=500`-token budget) and includes capsules in Tier-2 `memory_search` (`<=800` tokens, `scope_weight` `1.1`).
+- **Claude `PreCompact` handling (`adapters`, `cli`, `capture`, `config`):**
+  - Added `HookPhase::PreCompact` (`hook claude pre-compact` / `precompact` alias), `AdapterError::UnsupportedPhase` for Codex/`agy`, and `ClaudePreCompactPayload` parsing (`trigger`, `transcript_path`, `custom_instructions`).
+  - Flushes transcript observations/capsules, persists non-empty `custom_instructions` as a sanitized capsule, runs passive WAL checkpointing (`>1 MiB`), and returns fail-open `{}` with exit `0` while keeping `SessionStart` (`source: "compact"`) cache-safe.
+  - Updated `session-memory hooks print [--shadow]` to emit Claude Code's `PreCompact` hook without `SESSION_MEMORY_INJECT=0`.
+- **Optional write-time CJK bigram FTS5 indexing (`cjk`, `store_v3`, `retrieve_search`, `cli_ops`):**
+  - Added `Config.cjk_bigram_fts` (default `false`), schema `v3` (`PRAGMA user_version = 3`) transactional `v2 -> v3` migration (`OpenMode::Read` remains strictly read-only), `memories_cjk_fts` (`tokenize='unicode61'`), `memory_meta['cjk_fts_ready']`, and `session-memory reindex [--cjk-bigram | --clear]`.
+  - Indexes deduplicated overlapping 2-char CJK bigrams from `content` + `referenced_files` on every write (`DELETE` + `INSERT` in `BEGIN IMMEDIATE`; cleared on delete via `memories_ad` and cleared on toggle-off writes), and queries `memories_cjk_fts` (`<=64` query bigrams) while preserving parameterized `<3`-char `instr()` fallback for non-CJK short tokens, 1-char CJK queries, disabled configs, and unindexed/unmigrated DBs.
+- **Hardening & module splits (`capture`, `capture_parsers`, `diag`, `store_registry`, `retrieve_search`, `cli_ops`):**
+  - Updated `sanitize_command` to strip chained `cd <dir> &&` prefixes and split oversized modules so every `.rs` file remains strictly `< 800` lines.
+
+### Changed
+
+- Bumped `Cargo.toml` version and MCP `serverInfo.version` to `0.3.0`.
+
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- **Zero-LLM-token automatic transcript capture (`capture`, `store_capture`):**
+  - Incremental byte-offset JSONL readers for Claude Code (`assistant`/`user` `tool_use`/`tool_result`, skipping `isSidechain`/`isMeta`/`isCompactSummary`), Codex CLI (`response_item` `function_call`/`custom_tool_call` including `apply_patch`), and Antigravity CLI (`agy` `PLANNER_RESPONSE`/`GENERIC` with double-encoded JSON arg unwrapping and fallback transcript path resolution).
+  - Bounded `1 MiB` tail reads on `Stop`, clean line-boundary recovery on truncation/rotation, and bounded catch-up (up to `2` recent unclosed sessions) during `Stop` and `gc` so transcripts survive `Ctrl+C`.
+  - Deterministic extraction rules writing `origin='telemetry'` (`pinned=0`): recurring passing command habit promotion (`>=2` distinct sessions), `(error -> fix)` gotcha mining within a 5-turn window anchored to `HEAD` and edited files, and automatic `branch_ephemeral` / `branch_state` activity snapshots that never overwrite manual `handoff_checkpoint` cards.
+  - Pure string/char parsing (zero new `Regex` allocations, zero new dependencies) with full pre-write secret redaction, sensitive-path dropping (`.env*`, `~/keys/*`, `~/.ssh/*`, `*.pem`), and `<session-memory-context>` delimiter escaping.
+- **Schema `v2` & transactional migration (`store`, `store_capture`):**
+  - Idempotent `BEGIN IMMEDIATE` `v1 -> v2` migration in `OpenMode::Write` (preserving `OpenMode::Read` strictly read-only) that widens `memories.origin` to include `'telemetry'`, preserves all existing row IDs and rebuilds `memories_fts`, extends `session_cursors` with `transcript_path` and `byte_offset`, and adds `command_observations` capped at `200` latest rows.
+- **Turn-1 bootstrap activity surfacing (`retrieve`):**
+  - Surfaces `[branch]` when no manual handoff exists (`<=220` tokens) and compact `[activity]` (`<=90` tokens) when a newer telemetry snapshot exists from another session after an older manual handoff, keeping total bootstrap `<=500` tokens.
+- **Integration tests & sanitized fixtures (`tests/capture_transcripts.rs`):**
+  - End-to-end coverage for `v1 -> v2` migration, all three transcript parsers, incremental cursors, habit promotion, `(error -> fix)` mining, manual handoff precedence, `Ctrl+C` catch-up, truncation, `>1 MiB` tail reads, and transcript hygiene.
+
+### Changed
+
+- Updated `Cargo.toml` version and MCP `serverInfo.version` (via `env!("CARGO_PKG_VERSION")`) to `0.2.0`.
+- Extended `HookEventV1` and all three harness adapters with optional `transcript_path` and `last_assistant_message` fields.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

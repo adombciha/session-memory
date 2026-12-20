@@ -1,0 +1,8 @@
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"sc_1","name":"Bash","input":{"command":"cargo test --ignored"}}]}}
+{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"sc_1","is_error":false,"content":"ok"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_edit","name":"Edit","input":{"file_path":"src/lib.rs"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_edit","is_error":false,"content":"updated"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_fail","name":"Bash","input":{"command":"cargo test"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_fail","is_error":true,"content":"Exit code 101\nerror[E0433]: failed to resolve: missing feature flag"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_fix","name":"Bash","input":{"command":"cargo test --features full"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_fix","is_error":false,"content":[{"type":"text","text":"test result: ok. 12 passed; 0 failed"}]}]}}

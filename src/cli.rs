@@ -2,11 +2,14 @@ use std::any::Any;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use std::{env, fmt::Display, fs};
+use std::{env, fs};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::adapters::{self, agy};
+use crate::cli_ops::{
+    cmd_doctor, cmd_gc, cmd_hooks_print, cmd_pause, cmd_reindex, em, open_ws, reg_touch,
+};
 use crate::config::{
     self, Config, DiagEvent, HarnessKind, HookPhase, MemoryKind, MemoryOrigin, MemoryScope,
     MAX_PIN_CHARS, MAX_REFERENCED_FILES, MAX_REFERENCED_FILE_CHARS,
@@ -34,7 +37,22 @@ macro_rules! arg_enum {
     };
 }
 arg_enum!(HarnessArg => HarnessKind { Claude => Claude, Codex => Codex, Agy => Agy });
-arg_enum!(PhaseArg => HookPhase { Start => Start, Stop => Stop });
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PhaseArg {
+    Start,
+    Stop,
+    #[value(name = "pre-compact", alias = "precompact")]
+    PreCompact,
+}
+impl From<PhaseArg> for HookPhase {
+    fn from(v: PhaseArg) -> Self {
+        match v {
+            PhaseArg::Start => HookPhase::Start,
+            PhaseArg::Stop => HookPhase::Stop,
+            PhaseArg::PreCompact => HookPhase::PreCompact,
+        }
+    }
+}
 arg_enum!(ScopeArg => MemoryScope { Repo => RepoDurable, Branch => BranchEphemeral });
 arg_enum!(KindArg => MemoryKind { Habit => Habit, Gotcha => Gotcha, Note => Note });
 
@@ -111,6 +129,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: HooksSubcommand,
     },
+    /// Rebuild or clear optional CJK bigram FTS5 index
+    Reindex {
+        #[arg(long)]
+        cjk_bigram: bool,
+        #[arg(long, conflicts_with = "cjk_bigram")]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,6 +153,8 @@ struct HookCtx {
     branch: String,
     session_id: String,
     est_tokens: usize,
+    records_written: usize,
+    redacted_count: usize,
 }
 enum HookFail {
     Busy(String),
@@ -136,9 +163,6 @@ enum HookFail {
 
 fn env_get(k: &str) -> Option<String> {
     env::var(k).ok()
-}
-fn em<T, E: Display>(r: Result<T, E>, m: &str) -> Result<T, String> {
-    r.map_err(|e| format!("{m}: {e}"))
 }
 fn map_store(e: StoreError) -> HookFail {
     if e.is_busy() {
@@ -169,9 +193,9 @@ fn log_diag(
         session_id: c.session_id.clone(),
         outcome: out.into(),
         latency_ms: ms,
-        records_written: 0,
+        records_written: c.records_written,
         est_tokens: c.est_tokens,
-        redacted_count: 0,
+        redacted_count: c.redacted_count,
         error_code: err,
     };
     let _ = config::append_diag_event(&dir, &ev);
@@ -188,7 +212,7 @@ fn hook_fail_exit(
     if env_get("SESSION_MEMORY_DISABLED").as_deref() != Some("1") {
         log_diag(dd, hp, c, out, ms, Some(msg));
     }
-    if hp.0 == HarnessKind::Agy || hp.1 == HookPhase::Stop {
+    if hp.0 == HarnessKind::Agy || matches!(hp.1, HookPhase::Stop | HookPhase::PreCompact) {
         println!("{{}}");
     }
 }
@@ -269,80 +293,105 @@ fn try_run_hook(
     *dd_out = Some(dd.clone());
     let cfg = Config::load_or_default(&dd);
     if config::is_exempt(&ev.cwd, &env_get, &cfg, &dd) {
-        return Ok((
-            if p == HookPhase::Start {
-                adapter.render_start_response(None)
-            } else {
-                adapter.render_stop_response()
-            },
-            None,
-        ));
+        let reply = match p {
+            HookPhase::Start => adapter.render_start_response(None),
+            HookPhase::PreCompact => adapter.render_precompact_response(),
+            HookPhase::Stop => adapter.render_stop_response(),
+        };
+        return Ok((reply, None));
     }
 
-    if p == HookPhase::Start {
-        if adapter.should_skip_start(&ev) {
-            return Ok((adapter.render_start_response(None), Some("skipped_source")));
-        }
-        if !config::should_inject_turn1(&ev.cwd, &env_get, &cfg) {
-            return Ok((adapter.render_start_response(None), Some("shadow")));
-        }
-        let ws = git::resolve_workspace(&ev.cwd, true);
-        (ctx.ws_id, ctx.branch) = (ws.workspace_id.clone(), ws.branch.clone());
-        let (mut st, created) =
-            MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Read).map_err(map_store)?;
-        let now = config::now_unix_secs();
-        if created {
-            let _ = store::upsert_workspace(&dd, &ws.workspace_id, &ws.main_root, now);
-        }
-        let mut resp = (adapter.render_start_response(None), Some("already_seeded"));
-        if !st
-            .get_session_seeded(h, &ev.session_id)
-            .map_err(map_store)?
-        {
-            let b = retrieve::render_bootstrap(&st, &ws, now).map_err(map_store)?;
-            let (ms, sid, br) = (
-                started.elapsed().as_millis() as u64,
-                &ev.session_id,
-                &ws.branch,
-            );
-            let r = st.record_injection(
-                now,
-                h.as_str(),
-                sid,
-                br,
-                "bootstrap",
-                &b.record_ids,
-                &b.scores,
-                b.est_tokens,
-                ms,
-            );
-            r.map_err(map_store)?;
-            st.mark_session_seeded(h, sid, now).map_err(map_store)?;
-            ctx.est_tokens = b.est_tokens;
-            resp = (adapter.render_start_response(Some(&b.text)), Some("ok"));
-        }
-        if h == HarnessKind::Agy {
-            if let Ok(sd) = config::runtime_seeded_dir_with(&env_get) {
-                let _ = agy::write_agy_marker(&sd, &ev.session_id);
+    match p {
+        HookPhase::Start => {
+            if adapter.should_skip_start(&ev) {
+                return Ok((adapter.render_start_response(None), Some("skipped_source")));
             }
+            if !config::should_inject_turn1(&ev.cwd, &env_get, &cfg) {
+                return Ok((adapter.render_start_response(None), Some("shadow")));
+            }
+            let ws = git::resolve_workspace(&ev.cwd, true);
+            (ctx.ws_id, ctx.branch) = (ws.workspace_id.clone(), ws.branch.clone());
+            let (mut st, created) =
+                MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Read).map_err(map_store)?;
+            let now = config::now_unix_secs();
+            if created {
+                let _ = store::upsert_workspace(&dd, &ws.workspace_id, &ws.main_root, now);
+            }
+            let mut resp = (adapter.render_start_response(None), Some("already_seeded"));
+            if !st
+                .get_session_seeded(h, &ev.session_id)
+                .map_err(map_store)?
+            {
+                let b = retrieve::render_bootstrap(&st, &ws, now).map_err(map_store)?;
+                let (ms, sid, br) = (
+                    started.elapsed().as_millis() as u64,
+                    &ev.session_id,
+                    &ws.branch,
+                );
+                let r = st.record_injection(
+                    now,
+                    h.as_str(),
+                    sid,
+                    br,
+                    "bootstrap",
+                    &b.record_ids,
+                    &b.scores,
+                    b.est_tokens,
+                    ms,
+                );
+                r.map_err(map_store)?;
+                st.mark_session_seeded_with_transcript(h, sid, ev.transcript_path.as_deref(), now)
+                    .map_err(map_store)?;
+                ctx.est_tokens = b.est_tokens;
+                resp = (adapter.render_start_response(Some(&b.text)), Some("ok"));
+            }
+            if h == HarnessKind::Agy {
+                if let Ok(sd) = config::runtime_seeded_dir_with(&env_get) {
+                    let _ = agy::write_agy_marker(&sd, &ev.session_id);
+                }
+            }
+            Ok(resp)
         }
-        return Ok(resp);
+        HookPhase::PreCompact => {
+            let ws = git::resolve_workspace(&ev.cwd, false);
+            (ctx.ws_id, ctx.branch) = (ws.workspace_id.clone(), ws.branch.clone());
+            let (mut st, _) =
+                MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Write).map_err(map_store)?;
+            let now = config::now_unix_secs();
+            store::upsert_workspace(&dd, &ws.workspace_id, &ws.main_root, now)
+                .map_err(map_store)?;
+            let cap =
+                crate::capture::run_precompact_capture_and_maintenance(&mut st, &ws, &ev, now)
+                    .map_err(map_store)?;
+            (ctx.records_written, ctx.redacted_count) = (cap.records_written, cap.redacted_count);
+            Ok((adapter.render_precompact_response(), Some("ok")))
+        }
+        HookPhase::Stop => {
+            // Stop maintenance runs regardless of SESSION_MEMORY_INJECT=0 or pilot_paths.
+            let ws = git::resolve_workspace(&ev.cwd, false);
+            (ctx.ws_id, ctx.branch) = (ws.workspace_id.clone(), ws.branch.clone());
+            let (mut st, _) =
+                MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Write).map_err(map_store)?;
+            let now = config::now_unix_secs();
+            store::upsert_workspace(&dd, &ws.workspace_id, &ws.main_root, now)
+                .map_err(map_store)?;
+            let br = ws
+                .is_git
+                .then(|| git::local_branches(&ws.canon_cwd).ok())
+                .flatten();
+            let cap = crate::capture::run_stop_capture_and_maintenance(
+                &mut st,
+                &ws,
+                &ev,
+                br.as_ref(),
+                cfg.gc_grace_days,
+                now,
+            )
+            .map_err(map_store)?;
+            (ctx.records_written, ctx.redacted_count) = (cap.records_written, cap.redacted_count);
+            Ok((adapter.render_stop_response(), Some("ok")))
+        }
     }
-
-    // Stop maintenance runs regardless of SESSION_MEMORY_INJECT=0 or pilot_paths.
-    let ws = git::resolve_workspace(&ev.cwd, false);
-    (ctx.ws_id, ctx.branch) = (ws.workspace_id.clone(), ws.branch.clone());
-    let (mut st, _) =
-        MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Write).map_err(map_store)?;
-    let now = config::now_unix_secs();
-    store::upsert_workspace(&dd, &ws.workspace_id, &ws.main_root, now).map_err(map_store)?;
-    let br = ws
-        .is_git
-        .then(|| git::local_branches(&ws.canon_cwd).ok())
-        .flatten();
-    st.run_stop_maintenance(ws.is_git, br.as_ref(), cfg.gc_grace_days, now)
-        .map_err(map_store)?;
-    Ok((adapter.render_stop_response(), Some("ok")))
 }
 
 /// Dispatch all non-hook CLI commands, returning `Err` for exit code `1`.
@@ -373,29 +422,10 @@ pub fn run_command(cmd: Commands) -> Result<(), String> {
         Commands::Hooks { command } => match command {
             HooksSubcommand::Print { shadow } => cmd_hooks_print(shadow),
         },
+        Commands::Reindex { cjk_bigram, clear } => cmd_reindex(cjk_bigram, clear),
     }
 }
 
-fn ws_data(snap: bool) -> Result<(PathBuf, WorkspaceInfo), String> {
-    Ok((
-        em(config::data_dir(), "無法解析資料目錄")?,
-        git::resolve_workspace(&em(env::current_dir(), "無法取得工作目錄")?, snap),
-    ))
-}
-fn open_ws(m: OpenMode, snap: bool) -> Result<(PathBuf, WorkspaceInfo, MemoryStore), String> {
-    let (dd, ws) = ws_data(snap)?;
-    let (st, _) = em(
-        MemoryStore::open(&dd, &ws.workspace_id, m),
-        "開啟記憶庫失敗",
-    )?;
-    Ok((dd, ws, st))
-}
-fn reg_touch(dd: &Path, ws: &WorkspaceInfo, now: i64) -> Result<(), String> {
-    em(
-        store::upsert_workspace(dd, &ws.workspace_id, &ws.main_root, now),
-        "更新註冊表失敗",
-    )
-}
 fn is_forbidden_root(ws: &WorkspaceInfo) -> bool {
     let c = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let (mr, cwd, root, h) = (
@@ -603,196 +633,5 @@ fn cmd_forget(id: i64) -> Result<(), String> {
         return Err(format!("找不到記憶 [mem:{id}]"));
     }
     println!("已刪除記憶 [mem:{id}]");
-    Ok(())
-}
-
-fn check_qc(name: &str, r: Result<Vec<String>, StoreError>) -> Result<(), String> {
-    let v = em(r, &format!("{name} 檢查失敗"))?;
-    println!("{name} quick_check: {}", v.join(", "));
-    if v.as_slice() != ["ok"] {
-        return Err(format!("{name} PRAGMA quick_check 未通過"));
-    }
-    Ok(())
-}
-
-fn cmd_doctor(verify: bool) -> Result<(), String> {
-    let (dd, ws) = ws_data(false)?;
-    let now = config::now_unix_secs();
-    check_qc("registry.sqlite", store::quick_check_registry(&dd))?;
-    let entries = em(store::list_workspaces(&dd), "讀取 workspaces 失敗")?;
-    let age_s = entries
-        .iter()
-        .find(|e| e.workspace_id == ws.workspace_id)
-        .map_or("尚未註冊".into(), |e| {
-            format!(
-                "last_seen_at 距今 {}",
-                retrieve::format_age(now, e.last_seen_at)
-            )
-        });
-    println!(
-        "目前工作區 {} {age_s}（總數: {}）",
-        ws.workspace_id,
-        entries.len()
-    );
-    if config::workspace_dir(&dd, &ws.workspace_id)
-        .join("memory.db")
-        .exists()
-    {
-        let (st, _) = em(
-            MemoryStore::open(&dd, &ws.workspace_id, OpenMode::Read),
-            "開啟 memory.db 失敗",
-        )?;
-        check_qc("memory.db", st.quick_check())?;
-        let _ = st.checkpoint_wal_truncate();
-    } else {
-        println!("memory.db: 尚未建立（目前工作區無記憶庫）");
-    }
-    let diag = dd.join("diag.jsonl");
-    if diag.exists() {
-        let raw = em(fs::read_to_string(&diag), "讀取 diag.jsonl 失敗")?;
-        let is_err = |e: &DiagEvent| {
-            e.error_code.is_some()
-                || matches!(
-                    e.outcome.as_str(),
-                    "error" | "panic" | "busy" | "critical_corrupt_quarantined"
-                )
-        };
-        let errs: Vec<DiagEvent> = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<DiagEvent>(l).ok())
-            .filter(is_err)
-            .collect();
-        println!("diag.jsonl 近期異常事件數: {}", errs.len());
-        for e in errs.iter().rev().take(5) {
-            println!(
-                "  ts={} {}:{} outcome={} err={}",
-                e.ts,
-                e.harness,
-                e.phase,
-                e.outcome,
-                e.error_code.as_deref().unwrap_or("-")
-            );
-        }
-    } else {
-        println!("diag.jsonl: 尚無診斷紀錄");
-    }
-    if verify {
-        verify_host_configs()?;
-    }
-    Ok(())
-}
-
-fn verify_host_configs() -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "無法解析家目錄".to_string())?;
-    println!("宿主設定唯讀檢查 (--verify):");
-    for (label, rel) in [
-        ("Claude Hooks", ".claude/settings.json"),
-        ("Claude MCP", ".claude.json"),
-        ("Codex Hooks", ".codex/hooks.json"),
-        ("Codex MCP", ".codex/config.toml"),
-        ("Agy Hooks", ".gemini/config/hooks.json"),
-        ("Agy MCP", ".gemini/config/mcp_config.json"),
-    ] {
-        let p = home.join(rel);
-        let status = match fs::read_to_string(&p) {
-            Ok(c) => format!(
-                "存在 | 已設定={} | 格式有效={}",
-                c.contains("session-memory"),
-                !rel.ends_with(".json") || serde_json::from_str::<serde_json::Value>(&c).is_ok()
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => "不存在".into(),
-            Err(e) => format!("讀取失敗 ({e})"),
-        };
-        println!("  [{label}] {}: {status}", p.display());
-    }
-    Ok(())
-}
-
-fn cmd_gc(dry_run: bool, prune: bool) -> Result<(), String> {
-    let m = if dry_run {
-        OpenMode::Read
-    } else {
-        OpenMode::Write
-    };
-    let (dd, ws, mut st) = open_ws(m, false)?;
-    let (cfg, now) = (Config::load_or_default(&dd), config::now_unix_secs());
-    if !dry_run {
-        reg_touch(&dd, &ws, now)?;
-    }
-    let br = ws
-        .is_git
-        .then(|| git::local_branches(&ws.canon_cwd).ok())
-        .flatten();
-    let g = cfg.gc_grace_days;
-    let r = em(
-        st.run_gc(ws.is_git, br.as_ref(), g, now, dry_run, prune),
-        "執行 GC 失敗",
-    )?;
-    println!(
-        "GC 完成 (dry_run={dry_run}, prune={prune}): demoted={}, wal={}, quota_del={}, vacuumed={}, inspected={}, missing={}, cleared={}, purged={}",
-        r.demoted_branches, r.wal_checkpointed, r.quota.deleted_rows, r.quota.vacuumed, r.tombstone.inspected, r.tombstone.marked_missing, r.tombstone.cleared_missing, r.tombstone.purged
-    );
-    Ok(())
-}
-
-fn cmd_pause(off: bool) -> Result<(), String> {
-    let dd = em(config::data_dir(), "無法解析資料目錄")?;
-    let paused = dd.join("paused");
-    if off {
-        match fs::remove_file(&paused) {
-            Ok(()) => println!("已恢復 session-memory（移除 {}）", paused.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => println!("目前未處於暫停狀態。"),
-            Err(e) => return Err(format!("移除 paused 旗標失敗: {e}")),
-        }
-    } else {
-        em(config::touch_file_0600(&paused), "建立 paused 旗標失敗")?;
-        println!("已全域暫停 session-memory（建立 {}）", paused.display());
-    }
-    Ok(())
-}
-
-fn resolve_abs_bin() -> String {
-    if let Ok(e) = env::current_exe() {
-        return fs::canonicalize(&e).unwrap_or(e).to_string_lossy().into();
-    }
-    let fb = |h: PathBuf| h.join(".local/bin/session-memory").to_string_lossy().into();
-    dirs::home_dir().map_or_else(|| "session-memory".into(), fb)
-}
-
-fn cmd_hooks_print(shadow: bool) -> Result<(), String> {
-    let esc = resolve_abs_bin().replace('\\', "\\\\").replace('"', "\\\"");
-    let pfx = if shadow {
-        "SESSION_MEMORY_INJECT=0 "
-    } else {
-        ""
-    };
-    print!(
-        "\
-# Claude Code (~/.claude/settings.json)
-\"SessionStart\": [{{ \"matcher\": \"startup\", \"hooks\": [{{ \"type\": \"command\", \"command\": \"{pfx}{esc} hook claude start\", \"timeout\": 5 }}] }}],
-\"Stop\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{esc} hook claude stop\", \"timeout\": 5 }}] }}]
-
-# Claude Code MCP (~/.claude.json)
-\"session-memory\": {{ \"command\": \"{esc}\", \"args\": [\"mcp\"] }}
-
-# Codex CLI (~/.codex/hooks.json)
-\"SessionStart\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{pfx}{esc} hook codex start\", \"timeout\": 5 }}] }}],
-\"Stop\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{esc} hook codex stop\", \"timeout\": 5 }}] }}]
-
-# Codex CLI MCP (~/.codex/config.toml)
-[mcp_servers.session-memory]
-command = \"{esc}\"
-args = [\"mcp\"]
-
-# Antigravity CLI (~/.gemini/config/hooks.json)
-\"session-memory\": {{
-  \"PreInvocation\": [{{ \"command\": \"{pfx}{esc} hook agy start\", \"timeout\": 5 }}],
-  \"Stop\": [{{ \"command\": \"{esc} hook agy stop\", \"timeout\": 5 }}]
-}}
-
-# Antigravity CLI MCP (~/.gemini/config/mcp_config.json)
-\"session-memory\": {{ \"command\": \"{esc}\", \"args\": [\"mcp\"] }}
-"
-    );
     Ok(())
 }

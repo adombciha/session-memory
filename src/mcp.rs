@@ -112,7 +112,7 @@ pub(crate) fn serve_io_with<R: BufRead, W: Write>(
                 state.supports_roots = params
                     .pointer("/capabilities/roots")
                     .is_some_and(Value::is_object);
-                let res = json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"session-memory","version":"0.1.0"}});
+                let res = json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"session-memory","version":env!("CARGO_PKG_VERSION")}});
                 rpc_ok(id, res)
             }
             "ping" => rpc_ok(id, json!({})),

@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::hygiene;
+pub use crate::diag::{append_diag_event, DiagEvent};
 
 pub const MAX_BOOTSTRAP_TOKENS: usize = 500;
 pub const MAX_HANDOFF_BOOTSTRAP_TOKENS: usize = 220;
@@ -25,6 +25,14 @@ pub const DIAG_MAX_BYTES: u64 = 5_242_880; // 5 MiB
 pub const GC_GRACE_DAYS: u64 = 14;
 pub const MAX_CORRUPT_SNAPSHOTS: usize = 3;
 pub const MAX_INJECTIONS_AUDIT_ROWS: usize = 500;
+pub const MAX_CAPTURE_READ_BYTES: u64 = 1_048_576; // 1 MiB bounded read per stop
+pub const MAX_COMMAND_OBSERVATIONS: i64 = 200;
+pub const MAX_CATCHUP_SESSIONS: usize = 2;
+pub const MAX_BRANCH_ACTIVITY_TOKENS: usize = 90;
+pub const MAX_CAPSULE_CHARS: usize = 160;
+pub const MAX_CAPSULES_PER_BRANCH: usize = 8;
+pub const MAX_CAPSULES_TOTAL: usize = 64;
+pub const MAX_CAPSULES_BOOTSTRAP_TOKENS: usize = 90;
 pub const GIT_TIMEOUT_MS: u64 = 20;
 pub const HOOK_READ_TIMEOUT_MS: u64 = 150;
 pub const HOOK_STOP_TIMEOUT_MS: u64 = 250;
@@ -67,6 +75,8 @@ pub struct Config {
     pub pilot_paths: Vec<String>,
     #[serde(default = "default_gc_grace_days")]
     pub gc_grace_days: u64,
+    #[serde(default)]
+    pub cjk_bigram_fts: bool,
 }
 
 impl Default for Config {
@@ -75,6 +85,7 @@ impl Default for Config {
             ignore_paths: default_ignore_paths(),
             pilot_paths: default_pilot_paths(),
             gc_grace_days: default_gc_grace_days(),
+            cjk_bigram_fts: false,
         }
     }
 }
@@ -102,6 +113,20 @@ pub fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Format relative age (`<60s`, `<60m`, `<24h`, `Nd`) for inline provenance tags.
+pub fn format_age(now: i64, updated_at: i64) -> String {
+    let diff = now.saturating_sub(updated_at).max(0);
+    if diff < 60 {
+        format!("{diff}s")
+    } else if diff < 3_600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3_600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
 }
 
 /// Create a directory tree and enforce `0o700` permissions on Unix.
@@ -299,8 +324,38 @@ impl_str_enum!(HarnessKind, { Claude => "claude", Codex => "codex", Agy => "agy"
 pub enum HookPhase {
     Start,
     Stop,
+    #[serde(alias = "pre-compact")]
+    PreCompact,
 }
-impl_str_enum!(HookPhase, { Start => "start", Stop => "stop" });
+
+impl HookPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::PreCompact => "pre_compact",
+        }
+    }
+}
+
+impl fmt::Display for HookPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HookPhase {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "start" => Ok(Self::Start),
+            "stop" => Ok(Self::Stop),
+            "pre_compact" | "pre-compact" => Ok(Self::PreCompact),
+            other => Err(ConfigError::UnknownEnumValue(other.to_string())),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEventV1 {
@@ -310,6 +365,8 @@ pub struct HookEventV1 {
     pub cwd: PathBuf,
     pub source: Option<String>,
     pub stop_hook_active: bool,
+    pub transcript_path: Option<PathBuf>,
+    pub last_assistant_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -332,12 +389,14 @@ pub enum MemoryKind {
     Gotcha,
     BranchState,
     Note,
+    Capsule,
 }
 impl_str_enum!(MemoryKind, {
     Habit => "habit",
     Gotcha => "gotcha",
     BranchState => "branch_state",
     Note => "note",
+    Capsule => "capsule",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -354,11 +413,13 @@ pub enum MemoryOrigin {
     McpHandoff,
     McpPin,
     CliNote,
+    Telemetry,
 }
 impl_str_enum!(MemoryOrigin, {
     McpHandoff => "mcp_handoff",
     McpPin => "mcp_pin",
     CliNote => "cli_note",
+    Telemetry => "telemetry",
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,78 +468,43 @@ pub struct InjectionAudit {
     pub latency_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiagEvent {
-    pub ts: i64,
-    pub harness: String,
-    pub phase: String,
-    pub workspace_id: String,
-    pub branch: String,
-    pub session_id: String,
-    pub outcome: String,
-    pub latency_ms: u64,
-    pub records_written: usize,
-    pub est_tokens: usize,
-    pub redacted_count: usize,
-    pub error_code: Option<String>,
-}
-
-/// Sanitize and append one `DiagEvent` line to `<data_dir>/diag.jsonl`,
-/// rotating atomically to `diag.jsonl.1` when size reaches `DIAG_MAX_BYTES`.
-pub fn append_diag_event(data_dir: &Path, event: &DiagEvent) -> Result<(), ConfigError> {
-    ensure_dir_0700(data_dir)?;
-
-    let mut sanitized = event.clone();
-    let (session_id, c1) = hygiene::sanitize_snippet(&sanitized.session_id);
-    let (branch, c2) = hygiene::sanitize_snippet(&sanitized.branch);
-    sanitized.session_id = session_id;
-    sanitized.branch = branch;
-    let mut extra_redacted = c1 + c2;
-    if let Some(err) = sanitized.error_code.take() {
-        let (clean_err, c3) = hygiene::sanitize_snippet(&err);
-        extra_redacted += c3;
-        sanitized.error_code = Some(clean_err);
-    }
-    sanitized.redacted_count += extra_redacted;
-
-    let mut line = serde_json::to_string(&sanitized)?;
-    line.push('\n');
-
-    let diag_path = data_dir.join("diag.jsonl");
-    let backup_path = data_dir.join("diag.jsonl.1");
-
-    let current_size = match fs::metadata(&diag_path) {
-        Ok(meta) => meta.len(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(err) => return Err(ConfigError::Io(err)),
+/// Format JSON/TOML hook and MCP config snippets for all three harnesses.
+pub(crate) fn format_hooks_snippets(bin_path: &str, shadow: bool) -> String {
+    let esc = bin_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let pfx = if shadow {
+        "SESSION_MEMORY_INJECT=0 "
+    } else {
+        ""
     };
+    format!(
+        "\
+# Claude Code (~/.claude/settings.json)
+\"SessionStart\": [{{ \"matcher\": \"startup\", \"hooks\": [{{ \"type\": \"command\", \"command\": \"{pfx}{esc} hook claude start\", \"timeout\": 5 }}] }}],
+\"PreCompact\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{esc} hook claude pre-compact\", \"timeout\": 5 }}] }}],
+\"Stop\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{esc} hook claude stop\", \"timeout\": 5 }}] }}]
 
-    if current_size >= DIAG_MAX_BYTES
-        || (current_size > 0 && current_size.saturating_add(line.len() as u64) > DIAG_MAX_BYTES)
-    {
-        fs::rename(&diag_path, &backup_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
-        }
-    }
+# Claude Code MCP (~/.claude.json)
+\"session-memory\": {{ \"command\": \"{esc}\", \"args\": [\"mcp\"] }}
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&diag_path)?;
-    file.write_all(line.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&diag_path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+# Codex CLI (~/.codex/hooks.json)
+\"SessionStart\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{pfx}{esc} hook codex start\", \"timeout\": 5 }}] }}],
+\"Stop\": [{{ \"hooks\": [{{ \"type\": \"command\", \"command\": \"{esc} hook codex stop\", \"timeout\": 5 }}] }}]
+
+# Codex CLI MCP (~/.codex/config.toml)
+[mcp_servers.session-memory]
+command = \"{esc}\"
+args = [\"mcp\"]
+
+# Antigravity CLI (~/.gemini/config/hooks.json)
+\"session-memory\": {{
+  \"PreInvocation\": [{{ \"command\": \"{pfx}{esc} hook agy start\", \"timeout\": 5 }}],
+  \"Stop\": [{{ \"command\": \"{esc} hook agy stop\", \"timeout\": 5 }}]
+}}
+
+# Antigravity CLI MCP (~/.gemini/config/mcp_config.json)
+\"session-memory\": {{ \"command\": \"{esc}\", \"args\": [\"mcp\"] }}
+"
+    )
 }
 
 #[cfg(test)]
@@ -648,41 +674,5 @@ mod tests {
             fs::metadata(&file).expect("meta").permissions().mode() & 0o777,
             0o600
         );
-    }
-
-    #[test]
-    fn diag_jsonl_sanitizes_and_rotates_at_5_mib() {
-        let dir = TempDir::new().expect("tempdir");
-        let diag_path = dir.path().join("diag.jsonl");
-        // Pre-fill diag.jsonl to exactly 5 MiB.
-        write_file_0600(&diag_path, &vec![b'a'; DIAG_MAX_BYTES as usize]).expect("prefill");
-
-        let ev = DiagEvent {
-            ts: 1_700_000_000,
-            harness: "claude".to_string(),
-            phase: "start".to_string(),
-            workspace_id: "0123456789abcdef".to_string(),
-            branch: "main".to_string(),
-            session_id: "sess-1".to_string(),
-            outcome: "ok".to_string(),
-            latency_ms: 4,
-            records_written: 0,
-            est_tokens: 100,
-            redacted_count: 0,
-            error_code: Some("Bearer supersecret12345678 <session-memory-context".to_string()),
-        };
-        append_diag_event(dir.path(), &ev).expect("append");
-
-        let backup = dir.path().join("diag.jsonl.1");
-        assert!(backup.exists());
-        assert_eq!(fs::metadata(&backup).expect("bmeta").len(), DIAG_MAX_BYTES);
-
-        let content = fs::read_to_string(&diag_path).expect("read rotated");
-        assert!(!content.contains("supersecret12345678"));
-        assert!(!content.contains("<session-memory-context"));
-        assert!(content.contains("Bearer [REDACTED]"));
-        assert!(content.contains("[session-memory-context"));
-        let parsed: DiagEvent = serde_json::from_str(content.trim()).expect("valid jsonl");
-        assert!(parsed.redacted_count >= 1);
     }
 }
