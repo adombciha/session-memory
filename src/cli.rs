@@ -153,6 +153,9 @@ pub enum Commands {
         next_steps: Vec<String>,
         #[arg(long = "file")]
         files: Vec<String>,
+        /// Existing item to remove from the card (merge only; trimmed full-text match)
+        #[arg(long = "drop")]
+        drops: Vec<String>,
     },
 }
 
@@ -449,6 +452,7 @@ pub fn run_command(cmd: Commands) -> Result<(), String> {
             blockers,
             next_steps,
             files,
+            drops,
         } => cmd_handoff(
             &goal,
             merge,
@@ -457,6 +461,7 @@ pub fn run_command(cmd: Commands) -> Result<(), String> {
             blockers,
             next_steps,
             &files,
+            drops,
         ),
     }
 }

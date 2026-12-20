@@ -20,7 +20,7 @@ use crate::store::{
 const TOOL_SCHEMAS_JSON: &str = r#"[
   {"name":"memory_bootstrap","description":"Return the Turn-1 advisory context block on demand.","inputSchema":{"type":"object","properties":{"cwd":{"type":"string"}},"additionalProperties":false}},
   {"name":"memory_search","description":"Search workspace habits, gotchas, and handoffs (FTS5 trigram + <3-char fallback).","inputSchema":{"type":"object","required":["query"],"properties":{"cwd":{"type":"string"},"query":{"type":"string"},"synonyms":{"type":"array","items":{"type":"string"}},"paths":{"type":"array","items":{"type":"string"}},"error_tokens":{"type":"array","items":{"type":"string"}},"branch":{"type":"string"},"include_cold":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":5,"default":5}},"additionalProperties":false}},
-  {"name":"memory_handoff","description":"Replace or atomically merge the active branch handoff card (sum of trimmed fields <=1200 chars).","inputSchema":{"type":"object","required":["goal"],"properties":{"cwd":{"type":"string"},"branch":{"type":"string"},"mode":{"type":"string","enum":["replace","merge"],"default":"replace"},"goal":{"type":"string"},"completed":{"type":"array","items":{"type":"string"}},"blockers":{"type":"array","items":{"type":"string"}},"next_steps":{"type":"array","items":{"type":"string"}},"referenced_files":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}},
+  {"name":"memory_handoff","description":"Replace or atomically merge the active branch handoff card (sum of trimmed fields <=1200 chars). Merge may take a drop list: existing items equal after trimming are removed.","inputSchema":{"type":"object","required":["goal"],"properties":{"cwd":{"type":"string"},"branch":{"type":"string"},"mode":{"type":"string","enum":["replace","merge"],"default":"replace"},"goal":{"type":"string"},"completed":{"type":"array","items":{"type":"string"}},"blockers":{"type":"array","items":{"type":"string"}},"next_steps":{"type":"array","items":{"type":"string"}},"referenced_files":{"type":"array","items":{"type":"string"}},"drop":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}},
   {"name":"memory_pin","description":"Save a repo/branch habit, gotcha, or note (<=800 chars, writes pinned=0; human CLI sets pinned=1).","inputSchema":{"type":"object","required":["scope","kind","content"],"properties":{"cwd":{"type":"string"},"scope":{"type":"string","enum":["repo_durable","branch_ephemeral"]},"kind":{"type":"string","enum":["habit","gotcha","note"]},"content":{"type":"string"},"referenced_files":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}}
 ]"#;
 
@@ -445,6 +445,8 @@ struct HandoffArgs {
     next_steps: Vec<String>,
     #[serde(default)]
     referenced_files: Vec<String>,
+    #[serde(default)]
+    drop: Vec<String>,
 }
 
 fn run_memory_handoff(
@@ -497,13 +499,16 @@ fn run_memory_handoff(
                 now,
             },
             mode,
+            &p.drop,
         )
         .map_err(map_store_error)?;
     store::upsert_workspace(data_dir, &ws.workspace_id, &ws.main_root, now)
         .map_err(map_store_error)?;
     Ok(tool_text(&format!(
-        "Saved handoff [mem:{}] for branch {branch} (redacted: {})",
-        outcome.id, outcome.redacted_count
+        "Saved handoff [mem:{}] for branch {branch} (redacted: {}){}",
+        outcome.id,
+        outcome.redacted_count,
+        outcome.unmatched_note()
     )))
 }
 

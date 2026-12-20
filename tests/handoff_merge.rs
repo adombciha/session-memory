@@ -82,6 +82,7 @@ fn merge_on_empty_branch_creates_initial_handoff_and_merges_non_empty() {
                 100,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect("initial merge");
 
@@ -98,6 +99,7 @@ fn merge_on_empty_branch_creates_initial_handoff_and_merges_non_empty() {
                 200,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect("second merge");
     assert_ne!(first.id, second.id);
@@ -145,6 +147,7 @@ fn merge_overflow_preserves_active_card_and_returns_full_ground_truth() {
                 100,
             ),
             HandoffMode::Replace,
+            &[],
         )
         .expect("seed");
     let before = store
@@ -166,6 +169,7 @@ fn merge_overflow_preserves_active_card_and_returns_full_ground_truth() {
                 200,
             ),
             HandoffMode::Merge,
+            &[],
         )
         .expect_err("must reject overflow instead of silently dropping completed items");
 
@@ -207,6 +211,7 @@ fn concurrent_merges_preserve_items_from_both_sessions() {
         .save_handoff(
             &make_input("main", "Shared goal", &[], &[], &["base-step"], &[], 100),
             HandoffMode::Replace,
+            &[],
         )
         .expect("seed");
     drop(init_store);
@@ -222,6 +227,7 @@ fn concurrent_merges_preserve_items_from_both_sessions() {
             st.save_handoff(
                 &make_input("main", "Shared goal", &[], &[], &[step], &[], 200 + idx),
                 HandoffMode::Merge,
+                &[],
             )
             .expect("merge");
         }));
@@ -780,4 +786,205 @@ fn home_guard_blocks_explicit_branch_on_detached_head() {
         let (st, _) = env.open_read(home_repo).expect("read");
         assert!(st.list_memories_for_show(None).expect("list").is_empty());
     }
+}
+
+fn s(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(|x| (*x).to_string()).collect()
+}
+
+fn active_card(st: &MemoryStore, branch: &str) -> HandoffCard {
+    let m = st.get_active_handoff(branch).expect("get").expect("active");
+    serde_json::from_str(&m.content).expect("card json")
+}
+
+#[test]
+fn merge_drop_list_removes_existing_items_from_every_section() {
+    let data = TempDir::new().expect("data");
+    let (mut st, _) = MemoryStore::open(data.path(), "ws_drop", OpenMode::Write).expect("open");
+    let seed = make_input(
+        "main",
+        "G",
+        &["old-done"],
+        &["stale-blocker"],
+        &["stale-step", "keep-step"],
+        &[],
+        100,
+    );
+    st.save_handoff(&seed, HandoffMode::Replace, &[])
+        .expect("seed");
+    let out = st
+        .save_handoff(
+            &make_input("main", "G", &[], &[], &["new-step"], &[], 200),
+            HandoffMode::Merge,
+            &s(&[
+                "  stale-blocker  ",
+                "old-done",
+                "stale-step",
+                "keep",
+                " ",
+                "keep",
+            ]),
+        )
+        .expect("merge");
+    let card = active_card(&st, "main");
+    assert!(card.completed.is_empty());
+    assert!(card.blockers.is_empty());
+    assert_eq!(card.next_steps, vec!["keep-step", "new-step"]);
+    assert_eq!(out.unmatched_drops, vec!["keep"]);
+}
+
+#[test]
+fn merge_drop_list_with_only_unknown_items_leaves_card_unchanged() {
+    let data = TempDir::new().expect("data");
+    let (mut st, _) = MemoryStore::open(data.path(), "ws_drop2", OpenMode::Write).expect("open");
+    let seed = make_input("main", "G", &["d"], &["b"], &["n"], &[], 100);
+    st.save_handoff(&seed, HandoffMode::Replace, &[])
+        .expect("seed");
+    let before = active_card(&st, "main");
+    let out = st
+        .save_handoff(
+            &make_input("main", "G", &[], &[], &[], &[], 200),
+            HandoffMode::Merge,
+            &s(&["not-on-card"]),
+        )
+        .expect("merge");
+    assert_eq!(active_card(&st, "main"), before);
+    assert_eq!(out.unmatched_drops, vec!["not-on-card"]);
+
+    let out = st
+        .save_handoff(
+            &make_input("empty", "G", &[], &[], &[], &[], 300),
+            HandoffMode::Merge,
+            &s(&["x"]),
+        )
+        .expect("merge on empty branch");
+    assert_eq!(out.unmatched_drops, vec!["x"]);
+    assert_eq!(active_card(&st, "empty").goal, "G");
+}
+
+#[test]
+fn replace_with_drop_list_is_rejected_and_saves_nothing() {
+    let data = TempDir::new().expect("data");
+    let (mut st, _) = MemoryStore::open(data.path(), "ws_drop3", OpenMode::Write).expect("open");
+    let first = st
+        .save_handoff(
+            &make_input("main", "G", &[], &[], &["a"], &[], 100),
+            HandoffMode::Replace,
+            &[],
+        )
+        .expect("seed");
+    let before = st.get_active_handoff("main").expect("get").expect("active");
+    let err = st
+        .save_handoff(
+            &make_input("main", "G2", &[], &[], &["b"], &[], 200),
+            HandoffMode::Replace,
+            &s(&["a"]),
+        )
+        .expect_err("replace + drop must fail");
+    assert!(matches!(err, StoreError::DropListNeedsMerge), "{err:?}");
+    let after = st.get_active_handoff("main").expect("get").expect("active");
+    assert_eq!((after.id, after.content), (first.id, before.content));
+}
+
+#[test]
+fn drop_list_applies_before_the_char_cap() {
+    let data = TempDir::new().expect("data");
+    let (mut st, _) = MemoryStore::open(data.path(), "ws_drop4", OpenMode::Write).expect("open");
+    let big = "b".repeat(1100);
+    st.save_handoff(
+        &make_input("main", "G", &[], &[], &[&big], &[], 100),
+        HandoffMode::Replace,
+        &[],
+    )
+    .expect("seed");
+    let fresh = "n".repeat(200);
+    st.save_handoff(
+        &make_input("main", "G", &[], &[], &[&fresh], &[], 200),
+        HandoffMode::Merge,
+        &[],
+    )
+    .expect_err("without drop the card is over the cap");
+    st.save_handoff(
+        &make_input("main", "G", &[], &[], &[&fresh], &[], 300),
+        HandoffMode::Merge,
+        std::slice::from_ref(&big),
+    )
+    .expect("drop makes room");
+    assert_eq!(active_card(&st, "main").next_steps, vec![fresh]);
+}
+
+#[test]
+fn cli_and_mcp_merge_accept_drop_list_end_to_end() {
+    let data = TempDir::new().expect("data");
+    let run_dir = TempDir::new().expect("run");
+    let home = TempDir::new().expect("home");
+    let repo = TempDir::new().expect("repo");
+    init_repo(repo.path());
+    let cli = |args: &[&str]| {
+        cargo_bin_cmd!("session-memory")
+            .current_dir(repo.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_RUNTIME_DIR", run_dir.path())
+            .env("HOME", home.path())
+            .env_remove("SESSION_MEMORY_DISABLED")
+            .env_remove("SESSION_MEMORY_INJECT")
+            .args(args)
+            .output()
+            .expect("cli")
+    };
+    assert!(
+        cli(&["handoff", "--goal", "G", "--next", "a", "--next", "b"])
+            .status
+            .success()
+    );
+    let merged = cli(&[
+        "handoff", "--merge", "--goal", "G", "--drop", "a", "--drop", "zz",
+    ]);
+    assert!(merged.status.success(), "{merged:?}");
+    let stdout = String::from_utf8_lossy(&merged.stdout);
+    assert!(stdout.contains("zz"), "{stdout}");
+    let replace = cli(&["handoff", "--goal", "G", "--drop", "b"]);
+    assert!(!replace.status.success(), "{replace:?}");
+
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("session-memory"))
+        .arg("mcp")
+        .current_dir(repo.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_RUNTIME_DIR", run_dir.path())
+        .env("HOME", home.path())
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{req}").expect("write");
+        stdin.flush().expect("flush");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read");
+        serde_json::from_str(&line).expect("json")
+    };
+    let _ = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}));
+    let mut call = |id: u32, args: Value| -> Value {
+        rpc(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"memory_handoff","arguments":args}}))
+    };
+    let ok = call(2, json!({"goal":"G","mode":"merge","drop":["b"]}));
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+    let bad = call(3, json!({"goal":"G","drop":["x"]}));
+    assert_eq!(bad["result"]["isError"], true, "{bad}");
+    drop(stdin);
+    let _ = child.wait();
+
+    let ws = git::resolve_workspace(repo.path(), true);
+    let (st, _) = MemoryStore::open(
+        &data.path().join("session-memory"),
+        &ws.workspace_id,
+        OpenMode::Read,
+    )
+    .expect("read");
+    assert!(active_card(&st, &ws.branch).next_steps.is_empty());
 }

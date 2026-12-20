@@ -55,7 +55,7 @@ Claude Code's `PreCompact` hook (`session-memory hook claude pre-compact`, alias
 | `session-memory pause [--off]` | Create or remove the global pause marker |
 | `session-memory hooks print [--shadow]` | Print JSON/TOML snippets for all three harnesses (optionally in shadow mode) |
 | `session-memory reindex [--cjk-bigram \| --clear]` | Rebuild or clear the optional `memories_cjk_fts` CJK bigram FTS5 index |
-| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...]` | Save or atomically merge the active branch handoff card |
+| `session-memory handoff [--merge] [--branch <name>] --goal <text> [--done ...] [--blocker ...] [--next ...] [--file ...] [--drop ...]` | Save or atomically merge the active branch handoff card (`--drop` is merge-only: removes existing items equal after trimming; unmatched ones are listed) |
 
 ### MCP Tools (`stdio` JSON-RPC 2.0)
 
@@ -65,7 +65,7 @@ Claude Code's `PreCompact` hook (`session-memory hook claude pre-compact`, alias
 | --- | --- |
 | `memory_bootstrap` | Return the Turn-1 advisory context block on demand |
 | `memory_search` | Search habits, gotchas, and handoffs (`limit` 1..=5, `<=800` tokens) |
-| `memory_handoff` | Replace or atomically merge (`mode: "replace" \| "merge"`) the active branch handoff card (`<=1200` chars across card fields) |
+| `memory_handoff` | Replace or atomically merge (`mode: "replace" \| "merge"`) the active branch handoff card (`<=1200` chars across card fields); merge also accepts `drop` (existing items to remove, trimmed full-text match; rejected with replace) |
 | `memory_pin` | Save a habit, gotcha, or note (`<=800` chars; writes `pinned=0`, reserving `pinned=1` for human CLI) |
 
 ## Build, Test & Install
