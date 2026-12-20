@@ -243,6 +243,7 @@ fn concurrent_merges_preserve_items_from_both_sessions() {
 fn mcp_and_cli_handoff_merge_end_to_end() {
     let data = TempDir::new().expect("data");
     let run_dir = TempDir::new().expect("run");
+    let home = TempDir::new().expect("home");
     let repo = TempDir::new().expect("repo");
     init_repo(repo.path());
 
@@ -251,6 +252,9 @@ fn mcp_and_cli_handoff_merge_end_to_end() {
         .current_dir(repo.path())
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_RUNTIME_DIR", run_dir.path())
+        .env("HOME", home.path())
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
         .args([
             "handoff", "--goal", "CLI base", "--next", "task-a", "--next", "task-b",
         ])
@@ -262,6 +266,9 @@ fn mcp_and_cli_handoff_merge_end_to_end() {
         .current_dir(repo.path())
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_RUNTIME_DIR", run_dir.path())
+        .env("HOME", home.path())
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
         .args([
             "handoff", "--merge", "--goal", "CLI base", "--done", "task-a", "--next", "task-c",
             "--file", "lib.rs",
@@ -276,6 +283,9 @@ fn mcp_and_cli_handoff_merge_end_to_end() {
         .current_dir(repo.path())
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_RUNTIME_DIR", run_dir.path())
+        .env("HOME", home.path())
+        .env_remove("SESSION_MEMORY_DISABLED")
+        .env_remove("SESSION_MEMORY_INJECT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

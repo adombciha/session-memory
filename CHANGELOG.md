@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Tests
+
+- **Hermetic spawned binaries (`tests/handoff_merge.rs`, `tests/adversarial_regression.rs`):**
+  - Every integration test that launches `session-memory` now clears `SESSION_MEMORY_DISABLED` and `SESSION_MEMORY_INJECT` for the child process, so an exported `SESSION_MEMORY_DISABLED=1` (as in the pipeline baseline) no longer makes `mcp_and_cli_handoff_merge_end_to_end` fail. That test also gives the child its own temporary `HOME`.
+  - The `$HOME` symlink refusal test and the concurrent `note` test now reach the real code path instead of being short-circuited by the inherited kill switch. No assertion was changed and `src/` is untouched.
+
 ## [0.3.1] - 2026-12-20
 
 ### Added
